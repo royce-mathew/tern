@@ -52,8 +52,8 @@ pub enum Keyboard {
 	/// Linux and Android: `primary` is Ctrl, `secondary` the Super (Meta) key;
 	/// `AltGr` is a level of its own (no modifier the grid sees).
 	Linux,
-	/// The web client: the browser's platform determines whether `primary`
-	/// is Ctrl or ⌘. Alt is always Alt.
+	/// The web client. The grid reads physical Ctrl from the browser's
+	/// keyboard convention. Alt is always Alt.
 	Web,
 	/// macOS read as on PCs, for Ctrl and ⌘ swapped system-wide (Karabiner,
 	/// Modifier Keys): `primary` is the Ctrl key, `secondary` ⌘; Option types or
@@ -89,23 +89,30 @@ impl Keyboard {
 	}
 
 	/// Whether it reports Ctrl as `primary` and the Windows/Super key as
-	/// `secondary` (including a PC browser and [`Keyboard::Swapped`]).
-	pub fn is_pc(self) -> bool {
-		self.keymap() == Keymap::Pc
+	/// `secondary` (Windows, Linux, [`Keyboard::Swapped`]).
+	pub const fn is_pc(self) -> bool {
+		matches!(self, Self::Windows | Self::Linux | Self::Swapped)
 	}
 
-	/// The convention [`Held::modifiers`] used to report the keys, so
-	/// [`Modifiers::physical`] can recover them. On the web this follows
-	/// the browser, not the machine running the terminal.
-	#[cfg_attr(
-		not(wasm),
-		expect(clippy::missing_const_for_fn, reason = "the web client reads the browser")
-	)]
-	pub fn keymap(self) -> Keymap {
-		match self {
-			Self::Apple => Keymap::Apple,
-			Self::Windows | Self::Linux | Self::Swapped => Keymap::Pc,
-			Self::Web => stencil_kit::shortcut_keymap(),
+	/// The conventions its [`Modifiers`] follow: the PC's where it reports
+	/// Ctrl as `primary` ([`Keyboard::is_pc`]), else Apple's (the web
+	/// client's modifiers are taken as reported). [`Modifiers::physical`]
+	/// reads the physical keys by it, [`Held::modifiers`] reports them.
+	pub const fn keymap(self) -> Keymap {
+		if self.is_pc() {
+			Keymap::Pc
+		} else {
+			Keymap::Apple
+		}
+	}
+
+	/// Recover the physical modifiers the browser reported without changing
+	/// the shortcut convention of the rest of the window.
+	fn terminal_keymap(self) -> Keymap {
+		if self == Self::Web {
+			stencil_kit::shortcut_keymap()
+		} else {
+			self.keymap()
 		}
 	}
 }
@@ -181,11 +188,12 @@ pub fn press(
 	let key = &pressed.key;
 	let latin = pressed.latin_key();
 	let alt = option.is_alt(keyboard, pressed.mods);
-	let mods = pressed.mods.physical(keyboard.keymap());
+	let keymap = keyboard.terminal_keymap();
+	let mods = pressed.mods.physical(keymap);
 	let m = encoded(mods);
 	if mods.meta {
 		let plain = !mods.ctrl && !mods.alt && !mods.shift;
-		if !keyboard.is_pc() {
+		if keymap == Keymap::Apple {
 			match latin {
 				Key::Char('c') if plain => return Press::Copy,
 				_ if is_system_chord(latin, mods) => return Press::App,
@@ -348,7 +356,7 @@ fn key_event(key: TermKey, mods: Mods, base: Option<char>) -> KeyEvent<'static> 
 /// them: the Shift, Control and Alt keys held (⌘ and the Windows/Super key
 /// are never encoded).
 pub fn term_mods(keyboard: Keyboard, mods: Modifiers) -> Mods {
-	encoded(mods.physical(keyboard.keymap()))
+	encoded(mods.physical(keyboard.terminal_keymap()))
 }
 
 /// The terminal modifiers of physical keys `held`.

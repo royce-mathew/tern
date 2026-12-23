@@ -353,6 +353,8 @@ fn advance_in(
 	if matches!(press.key, Key::Other(code) if code.is_modifier()) {
 		return (None, Sequence::current(doc).cloned().unwrap_or_default());
 	}
+	let grid = web_grid(doc, keymap);
+	let keymap = grid.unwrap_or(keymap);
 	if let Some(seq) = Sequence::current(doc)
 		&& let Some((resolved, after)) = next(keymap, seq, doc.now, press, here)
 	{
@@ -389,7 +391,40 @@ fn advance_in(
 			.focused()
 			.and_then(|n| doc.edit_context(n))
 			.is_some_and(|context| !context.read_only);
-	first(keymap, press, |action| here(action) && !(typing && keymap.native_action(action)))
+	let symbol = grid.and_then(|map| web_symbol(map, press));
+	first(keymap, symbol.as_ref().unwrap_or(press), |action| {
+		here(action) && !(typing && keymap.native_action(action))
+	})
+}
+
+fn grid_focused(doc: &Document) -> bool {
+	doc.focused().is_some_and(|n| doc.has_class(n, "tv-input"))
+}
+
+fn web_grid<'a>(doc: &Document, map: &'a Keymap) -> Option<&'a Keymap> {
+	map.web_grid.as_deref().filter(|_| grid_focused(doc))
+}
+
+/// Browsers omit the base of a shifted key. A recorded symbol (or an
+/// explicit unbind) wins over the grid's physical tab defaults. Otherwise
+/// recover a base only when the symbol and its position agree.
+fn web_symbol(map: &Keymap, press: &KeyPress) -> Option<KeyPress> {
+	let Key::Char(c) = press.key else { return None };
+	if !press.mods.shift || press.physical.unshifted.is_some() || !c.is_ascii_punctuation() {
+		return None;
+	}
+	let exact = [Shortcut { key: press.key, mods: Modifiers { alt_right: false, ..press.mods } }];
+	let mut adjusted = press.clone();
+	if !map.get(&exact).is_empty() || map.unbinds(&exact) || map.starts(&exact) {
+		adjusted.physical.code = Code::Unidentified;
+	} else {
+		let (code, base) = Code::us_key(c)?;
+		if code != press.physical.code || base == c {
+			return None;
+		}
+		adjusted.physical.unshifted = Some(base);
+	}
+	Some(adjusted)
 }
 
 /// Whether `press` types or edits text where text is edited: a character,
@@ -453,11 +488,7 @@ fn chords(press: &KeyPress) -> impl Iterator<Item = Shortcut> {
 		}),
 		_ => None,
 	};
-	// Try the recorder's inferred base only after the actual symbol.
-	let base = press
-		.shifted_base()
-		.map(|c| Shortcut { key: Key::Char(c), mods: Modifiers { alt_right: false, ..press.mods } });
-	Shortcut::pressed(press).chain(typed).chain(base)
+	Shortcut::pressed(press).chain(typed)
 }
 
 /// Whether `press` is a chord the keymap unbinds on purpose
@@ -483,16 +514,12 @@ fn first(
 ) -> (Option<Resolved>, Sequence) {
 	for chord in chords(press) {
 		let keys = [chord];
-		let binding = keymap.binding(&keys);
-		if let Some(action) = binding.unwrap_or_default().iter().find(|a| here(a)) {
+		if let Some(action) = keymap.get(&keys).iter().find(|a| here(a)) {
 			return (Some(Resolved::Run(action.clone())), Sequence::default());
 		}
 		if keymap.starts(&keys) {
 			let after = Sequence { keys: keys.to_vec(), repeat_until: None };
 			return (Some(Resolved::Sequence(None)), after);
-		}
-		if matches!(binding, Some([])) {
-			break;
 		}
 	}
 	(None, Sequence::default())
@@ -522,9 +549,8 @@ fn next(
 	for chord in chords(press) {
 		let mut keys = seq.keys.clone();
 		keys.push(chord);
-		let binding = keymap.binding(&keys);
-		let ran = binding
-			.unwrap_or_default()
+		let ran = keymap
+			.get(&keys)
 			.iter()
 			.find(|a| (!repeating || repeats(a)) && here(a));
 		if let Some(action) = ran {
@@ -537,9 +563,6 @@ fn next(
 		}
 		if !repeating && keymap.starts(&keys) {
 			return Some((Resolved::Sequence(None), Sequence { keys, repeat_until: None }));
-		}
-		if matches!(binding, Some([])) {
-			break;
 		}
 	}
 	(!repeating).then(|| (Resolved::Sequence(None), Sequence::default()))
@@ -755,10 +778,7 @@ impl<'a> Here<'a> {
 			screen: super::screen::focused(app),
 			draft,
 			editor: draft.or(file),
-			grid: app
-				.ui
-				.focused()
-				.is_some_and(|n| app.ui.has_class(n, "tv-input")),
+			grid: grid_focused(&app.ui),
 		}
 	}
 }
@@ -1265,7 +1285,8 @@ pub(super) fn publish(app: &mut Tern) {
 	let before = KeyContext::current(&app.ui).map_or(0, |ctx| ctx.applies.len());
 	let mut applies = stencil_hash::HashSet::with_capacity_and_hasher(before, Default::default());
 	applies.extend(
-		keymap
+		web_grid(&app.ui, &keymap)
+			.unwrap_or(&keymap)
 			.binds()
 			.iter()
 			.flat_map(|(_, actions)| actions)
@@ -1319,39 +1340,6 @@ pub(super) fn publish(app: &mut Tern) {
 	let root = app.ui.root();
 	app.ui.set_state(root, context);
 	super::surface::sync_tray_keys(app);
-}
-
-/// A PC browser supplies the clipboard on `paste`, not on keydown.
-/// Preventing the key cancels that event; running Paste here would read
-/// the previous clipboard. Keep sequences, other bindings and a shell's
-/// literal Ctrl+V on their normal paths.
-pub(super) fn browser_paste(doc: &Document, press: &KeyPress) -> bool {
-	let m = press.mods;
-	if m.alt || m.secondary || !(m.primary || m.shift) {
-		return false;
-	}
-	let paste = match press.latin_key() {
-		Key::Char('v' | 'V') => m.primary,
-		Key::Other(Code::Insert) => m.shift && !m.primary,
-		_ => false,
-	};
-	if !paste || keymap::keyboard() != Keyboard::Web || !Keyboard::Web.is_pc() {
-		return false;
-	}
-	let Some(ctx) = KeyContext::current(doc) else {
-		return false;
-	};
-	match ctx.resolve(doc, press) {
-		Some(Resolved::Run(Action::Run(Command::Paste) | Action::Edit(EditCommand::Paste))) => true,
-		None => {
-			ctx.composer.takes(press)
-				|| (doc
-					.focused()
-					.is_some_and(|n| doc.has_class(n, super::screen::INPUT_CLASS))
-					&& !unbound(press))
-		},
-		_ => false,
-	}
 }
 
 /// Whether Tern's keymap takes `press` where focus is in `doc`, as the
@@ -1724,6 +1712,30 @@ fn close_find(app: &mut Tern) -> bool {
 	open
 }
 
+/// Does this PC browser paste chord resolve to Paste in the focused grid?
+fn browser_paste(doc: &Document, press: &KeyPress) -> bool {
+	let m = press.mods;
+	if m.alt || m.secondary || !(m.primary || m.shift) {
+		return false;
+	}
+	match press.latin_key() {
+		Key::Char('v' | 'V') if m.primary => {},
+		Key::Other(Code::Insert) if m.shift && !m.primary => {},
+		_ => return false,
+	}
+	let Some(ctx) = KeyContext::current(doc) else {
+		return false;
+	};
+	if web_grid(doc, &ctx.keymap).is_none() {
+		return false;
+	}
+	let Some(Resolved::Run(action) | Resolved::Sequence(Some(action))) = ctx.resolve(doc, press)
+	else {
+		return false;
+	};
+	matches!(action, Action::Run(Command::Paste) | Action::Edit(EditCommand::Paste))
+}
+
 /// The document keydown listener.
 ///
 /// What the keymap takes is decided here, during dispatch, from what the
@@ -1765,7 +1777,10 @@ fn keydown_event(doc: &mut Document, ev: &mut Event) {
 	{
 		return;
 	}
+	// Let the browser deliver fresh data on paste, including for the
+	// last key of a sequence. Preventing keydown cancels that event.
 	if browser_paste(doc, &press) {
+		Sequence::default().store(doc);
 		return;
 	}
 	if claims(doc, &press) {
@@ -2139,37 +2154,6 @@ mod tests {
 			..Default::default()
 		};
 		Keymap::new(&settings, &PluginKeys::default()).0
-	}
-
-	#[test]
-	fn shifted_symbols_fall_back_only_on_matching_keys_with_unknown_layout() {
-		let map = Keymap::defaults(&crate::settings::Settings::default(), &PluginKeys::default());
-		let mut press = KeyPress {
-			key:      Key::Char('?'),
-			mods:     Modifiers { primary: true, shift: true, ..NONE },
-			physical: Physical { code: Code::Slash, unshifted: None },
-		};
-		let runs = |press: &KeyPress| first(&map, press, |_| true).0;
-		if Keyboard::HOST.is_pc() {
-			for (code, symbol, command) in [
-				(Code::Slash, '?', Command::InsertPath),
-				(Code::Comma, '<', Command::MoveTabLeft),
-				(Code::Period, '>', Command::MoveTabRight),
-				(Code::Backquote, '~', Command::NewShellBlock),
-				(Code::Semicolon, ':', Command::PipStashAll),
-				(Code::Backslash, '|', Command::ToggleTabOrientation),
-			] {
-				press.key = Key::Char(symbol);
-				press.physical.code = code;
-				assert_eq!(runs(&press), Some(Resolved::Run(Action::Run(command))));
-			}
-		}
-		press.key = Key::Char('{');
-		press.physical.code = Code::Digit7;
-		let bracket = |p: &KeyPress| chords(p).any(|chord| chord.key == Key::Char('['));
-		assert!(!bracket(&press));
-		press.physical = Physical { code: Code::BracketLeft, unshifted: Some('ü') };
-		assert!(!bracket(&press));
 	}
 
 	#[test]

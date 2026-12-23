@@ -117,9 +117,29 @@ pub struct Released {
 	pub lifted: bool,
 }
 
+/// The modifier-event keymap; web keyboards use the browser's platform.
+#[cfg(wasm)]
+fn physical_keymap(keyboard: Keyboard) -> Keymap {
+	if keyboard == Keyboard::Web {
+		stencil_platform::browser_keymap()
+	} else {
+		keyboard.keymap()
+	}
+}
+
+/// The keymap the local platform uses to report modifier events.
+#[cfg(not(wasm))]
+const fn physical_keymap(keyboard: Keyboard) -> Keymap {
+	keyboard.keymap()
+}
+
 /// The shortcut convention of the viewer's keyboard.
+#[cfg_attr(
+	not(wasm),
+	expect(clippy::missing_const_for_fn, reason = "the web client's version reads the browser")
+)]
 pub(super) fn convention(keyboard: Keyboard) -> Convention {
-	match keyboard.keymap() {
+	match physical_keymap(keyboard) {
 		Keymap::Apple => Convention::Mac,
 		Keymap::Pc => Convention::Pc,
 	}
@@ -128,8 +148,12 @@ pub(super) fn convention(keyboard: Keyboard) -> Convention {
 /// The modifier keys `m` holds on `keyboard`, as the protocol carries them:
 /// by the physical key, not its role, so Ctrl (a PC's `primary`, a Mac's
 /// `secondary`) is Control and ⌘ or the Windows/Super key Meta.
+#[cfg_attr(
+	not(wasm),
+	expect(clippy::missing_const_for_fn, reason = "the web client's version reads the browser")
+)]
 fn mods(m: Modifiers, keyboard: Keyboard) -> Mods {
-	let held = m.physical(keyboard.keymap());
+	let held = m.physical(physical_keymap(keyboard));
 	let mut bits = 0;
 	if held.shift {
 		bits |= Mods::SHIFT.0;
@@ -685,11 +709,6 @@ pub(super) fn key_down(doc: &mut Document, ev: &mut Event) {
 	let face = doc.context::<Rc<Face>>(ev.current).expect("screen context");
 	let (id, live, grabbed, full) = (face.id, face.drives, face.grab, face.full);
 	let plain = !(press.mods.shift || press.mods.alt || press.mods.primary || press.mods.secondary);
-	// Neither forward V to the host nor cancel the viewer's paste event.
-	if !grabbed && keys::browser_paste(doc, &press) {
-		ev.stop();
-		return;
-	}
 	let claimed = (!grabbed || keys::binds(&press, &Action::Run(Command::ReleaseScreen)))
 		&& keys::claims(doc, &press);
 	let ime = live && composing(doc, ev.current);
@@ -930,63 +949,6 @@ mod tests {
 	use stencil_ui::{Code as Key, Held as Keys, Keymap};
 
 	use super::*;
-
-	#[cfg(desktop)]
-	#[test]
-	fn web_paste_sends_the_viewers_clipboard_before_the_host_chord() {
-		use stencil_window::{ClipboardData, Doc};
-
-		use crate::{
-			daemon::wire,
-			view::{
-				keymap::tests::{web_down, web_window},
-				screen::Phase,
-			},
-		};
-
-		if !Keyboard::Web.is_pc() {
-			return;
-		}
-		let (mut app, sent) = web_window();
-		let id = app.session.new_screen();
-		app.session.set_screen_control(id, true);
-		app.render();
-		let view = app.stage.registered_mut::<ScreenView>(id).unwrap();
-		view.phase = Phase::Live;
-		view.os = Some(Os::Linux);
-		view.focus(&mut app.ui);
-		app.render();
-		assert!(super::super::drives(&app));
-		sent.lock().clear();
-		for (key, code, ctrl, shift) in [
-			(stencil_ui::Key::Char('v'), Key::KeyV, true, false),
-			(stencil_ui::Key::Char('V'), Key::KeyV, true, true),
-			(stencil_ui::Key::Other(Key::Insert), Key::Insert, false, true),
-		] {
-			assert!(!web_down(&mut app, key, code, ctrl, shift));
-			assert_eq!(app.input.paste, None);
-			assert!(app.paste(&ClipboardData { text: Some("viewer".into()), ..Default::default() }));
-			let mut sent = sent.lock();
-			let inputs: Vec<_> = sent
-				.drain(..)
-				.filter_map(|r| match r {
-					wire::Request::Screen {
-						request: request @ (Request::Clipboard(_) | Request::Key { .. }),
-						..
-					} => Some(request),
-					_ => None,
-				})
-				.collect();
-			assert!(
-				matches!(inputs.as_slice(), [
-				Request::Clipboard(text),
-				Request::Key { code: Code(HID_V), down: true, mods },
-				Request::Key { code: Code(HID_V), down: false, .. },
-			] if text == "viewer" && *mods == Mods::CONTROL),
-				"{inputs:?}"
-			);
-		}
-	}
 
 	#[test]
 	fn a_grab_starts_where_the_pointer_was_and_stays_on_the_display() {

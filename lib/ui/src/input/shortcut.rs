@@ -269,18 +269,6 @@ impl KeyPress {
 			.flatten()
 	}
 
-	/// A last-resort base character when the host (notably a browser)
-	/// can't report the unshifted key. Only infer a US pair when both
-	/// the shifted symbol and its physical position agree.
-	pub fn shifted_base(&self) -> Option<char> {
-		let Key::Char(c) = self.key else { return None };
-		if !self.mods.shift || self.physical.unshifted.is_some() || !c.is_ascii_punctuation() {
-			return None;
-		}
-		let (code, base) = Code::us_key(c)?;
-		(code == self.physical.code && base != c).then_some(base)
-	}
-
 	/// The modifier this press is when its key is a modifier key and no
 	/// other modifier is held (its own flag either way: hosts report it
 	/// before or after its change, on its press and release alike); `None`
@@ -406,11 +394,7 @@ impl Shortcut {
 			let held = Modifiers { alt_right: false, ..press.mods };
 			return if held == NONE { Self::tap(flag) } else { None };
 		}
-		let base = press
-			.us_char()
-			.or(press.physical.unshifted)
-			.or_else(|| press.shifted_base());
-		let key = match (press.key, base) {
+		let key = match (press.key, press.us_char().or(press.physical.unshifted)) {
 			(Key::Char(_), Some(c)) => fold(Key::Char(c)),
 			(key, _) => fold(key),
 		};
@@ -763,8 +747,6 @@ mod tests {
 			Shortcut::recorded(&KeyPress { key, mods, physical }).map(|s| s.to_string())
 		};
 		let cs = mods(true, false, true, false);
-		assert_eq!(record(Key::Char('!'), cs, Code::Digit1, None).as_deref(), Some("ctrl+shift+1"));
-		assert_eq!(record(Key::Char('!'), cs, Code::Digit8, None).as_deref(), Some("ctrl+shift+!"));
 		// Turkish Q ⌃⇧2 types `'`: the binding names the digit, as the defaults
 		// do.
 		assert_eq!(

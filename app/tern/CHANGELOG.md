@@ -15,7 +15,7 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
-- In Windows and Linux browsers, Ctrl+C and other plain Ctrl chords reach the terminal program, and Tern shortcuts use Ctrl+Shift
+- In a focused terminal in a Windows or Linux browser, Ctrl+C and other plain Ctrl chords reach the program. Tern shortcuts there use Ctrl+Shift
 
 ## 1.0.3
 
