@@ -1133,29 +1133,10 @@ impl Keymap {
 		let spelled = prefix_spelled(keyboard, settings, errors);
 		let prefix = keybind_chord(keyboard, spelled).expect("the prefix parses");
 		let parse = |keys: &str| vec![keys.parse::<Shortcut>().expect("default shortcuts parse")];
-		// On the web the browser's paste event supplies the fresh clipboard.
-		// Taking its keydown would cancel that event and read the last paste.
-		// Leave selection pastes, sequences and user overrides alone.
-		let browser = keyboard == Keyboard::Web && keyboard.is_pc();
-		let tern_keys = |keys: &str, action: &Action| {
-			let keys = default_keys(keyboard, keys, &prefix, Scope::Tern)?;
-			if browser
-				&& matches!(action, Action::Run(Command::Paste) | Action::Edit(EditCommand::Paste))
-				&& let [chord] = keys.as_slice()
-				&& chord.mods.shift
-				&& !chord.mods.alt
-				&& !chord.mods.secondary
-				&& matches!(
-					(chord.mods.primary, chord.key),
-					(true, Key::Char('v')) | (false, Key::Other(stencil_ui::Code::Insert))
-				) {
-				return None;
-			}
-			Some(keys)
-		};
+		let tern_keys = |keys: &str| default_keys(keyboard, keys, &prefix, Scope::Tern);
 		let defaults = DEFAULTS
 			.iter()
-			.filter_map(|(keys, action)| Some((tern_keys(keys, action)?, action.clone())));
+			.filter_map(|(keys, action)| Some((tern_keys(keys)?, action.clone())));
 		let editor = CodeChord::DEFAULTS
 			.iter()
 			.map(|&(k, c)| (parse(k), Action::Code(c)));
@@ -1205,7 +1186,7 @@ impl Keymap {
 		for table in presets::tables(settings.keymap) {
 			let rows = table.iter().flat_map(|&(keys, name)| {
 				let action: Action = name.parse().expect("preset actions parse");
-				let Some(keys) = tern_keys(keys, &action) else {
+				let Some(keys) = tern_keys(keys) else {
 					return Vec::new();
 				};
 				// A preset's copy or paste key also copies or pastes where
@@ -1300,19 +1281,22 @@ impl Keymap {
 			.collect();
 	}
 
+	/// An explicit unbind is an empty row, not a missing one: it stops
+	/// the search before another spelling of the press can take it.
+	pub(super) fn binding(&self, keys: &[Shortcut]) -> Option<&[Action]> {
+		self.index.get(keys).map(|&i| self.binds[i].1.as_slice())
+	}
+
 	/// `keys`' actions in priority order (empty when unbound).
 	pub fn get(&self, keys: &[Shortcut]) -> &[Action] {
-		self.index.get(keys).map_or(&[], |&i| &self.binds[i].1)
+		self.binding(keys).unwrap_or_default()
 	}
 
 	/// Whether `keys` are unbound on purpose (`unbind` or `[]` in
 	/// `keybinds`, a preset's or a plugin's), so they reach the program even
 	/// where a view would take them itself.
 	pub fn unbinds(&self, keys: &[Shortcut]) -> bool {
-		self
-			.index
-			.get(keys)
-			.is_some_and(|&i| self.binds[i].1.is_empty())
+		matches!(self.binding(keys), Some([]))
 	}
 
 	/// Whether `keys` start a bound sequence, so a press of them waits for
@@ -2235,11 +2219,14 @@ fn rebind(settings: &mut Settings, keys: &[Shortcut], actions: Vec<Action>) {
 }
 
 #[cfg(test)]
-mod tests {
-	use stencil_ui::KeyPress;
+pub(super) mod tests {
+	use stencil_ui::{Code, InputEvent, KeyPress};
 
 	use super::*;
-	use crate::settings::KeymapPreset;
+	use crate::{
+		settings::KeymapPreset,
+		view::{Tern, keys as dispatch},
+	};
 
 	fn keys(s: &str) -> Vec<Shortcut> {
 		split(s).into_iter().map(|c| c.parse().expect(s)).collect()
@@ -2620,15 +2607,30 @@ mod tests {
 		}
 	}
 
+	/// A PC browser's keydown, including the missing base character with Shift.
+	pub(in crate::view) fn web_down(
+		app: &mut Tern,
+		key: Key,
+		code: Code,
+		primary: bool,
+		shift: bool,
+	) -> bool {
+		dispatch::publish(app);
+		app.stage.lend_terms(&mut app.session);
+		let taken = app.ui.handle_input(InputEvent::KeyDown {
+			key,
+			mods: Modifiers { primary, shift, ..Modifiers::default() },
+			repeat: false,
+			physical: Physical { code, unshifted: if shift { None } else { key.us_physical().1 } },
+		});
+		app.stage.reclaim_terms(&mut app.session);
+		app.drain_deferred();
+		taken
+	}
+
 	#[test]
 	fn web_grid_leaves_paste_to_the_browser_and_switches_panes_on_shifted_brackets() {
-		use stencil_ui::{Code, InputEvent};
-
-		use crate::{
-			layout::Axis,
-			session::Session,
-			view::{Tern, keys},
-		};
+		use crate::{layout::Axis, session::Session};
 
 		if !Keyboard::Web.is_pc() {
 			return;
@@ -2648,17 +2650,7 @@ mod tests {
 			let pane = app.session.focus_id().unwrap();
 			let input = app.stage.grid(&app.ui, pane).unwrap().input();
 			app.ui.focus(input);
-			keys::publish(app);
-			app.stage.lend_terms(&mut app.session);
-			let taken = app.ui.handle_input(InputEvent::KeyDown {
-				key,
-				mods: Modifiers { primary, shift: true, ..Modifiers::default() },
-				repeat: false,
-				physical: Physical { code, unshifted: None },
-			});
-			app.stage.reclaim_terms(&mut app.session);
-			app.drain_deferred();
-			taken
+			web_down(app, key, code, primary, true)
 		};
 		assert!(!down(&mut app, Key::Char('V'), Code::KeyV, true));
 		assert!(!down(&mut app, Key::Other(Code::Insert), Code::Insert, false));
@@ -2667,6 +2659,134 @@ mod tests {
 		assert_eq!(app.session.focus_id(), Some(left));
 		assert!(down(&mut app, Key::Char('}'), Code::BracketRight, true));
 		assert_eq!(app.session.focus_id(), Some(right));
+		CURRENT.set(previous);
+	}
+
+	/// A web window attached to a daemon that records what its panes receive.
+	#[cfg(desktop)]
+	pub(in crate::view) fn web_window()
+	-> (Tern, std::sync::Arc<parking_lot::Mutex<Vec<crate::daemon::wire::Request>>>) {
+		use crate::{
+			daemon::{
+				client::{self, Welcome},
+				identity::Identity,
+				wire,
+			},
+			session::Session,
+		};
+		let (client, sent) = client::recording(wire::VERSION, None);
+		// Until the daemon lists its panes, even a new shell waits for a
+		// snapshot.
+		client.hear(wire::Reply::Panes { epoch: 1, panes: Vec::new() });
+		let settings = Settings { shell: "/bin/sh".into(), ..Settings::default() };
+		let mut session = Session::new(settings, std::env::temp_dir(), true);
+		session.attach(client.clone(), Welcome {
+			ids:      1 << 20,
+			layout:   None,
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  wire::VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		});
+		session.set_wake(stencil_thread::Wake::Noop);
+		// A shell holds typing until its first prompt accepts input.
+		let id = session.focus_id().unwrap();
+		client.hear(wire::Reply::Output {
+			pane:   crate::session::hosts::native(id),
+			seq:    1,
+			bytes:  bytes::Bytes::from_static(b"\x1b]133;A\x07$ \x1b]133;B\x07"),
+			credit: 0,
+		});
+		assert!(session.pane_mut(id).unwrap().term.as_mut().unwrap().pump());
+		let mut app = Tern::new(session);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.render();
+		let (map, _) = Keymap::on(Keyboard::Web, &app.session.settings, &PluginKeys::default());
+		CURRENT.set(Rc::new(map));
+		(app, sent)
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn web_ctrl_v_sends_a_literal_to_shells_and_fresh_pastes_to_chat() {
+		use stencil_window::{ClipboardData, Doc};
+
+		use crate::daemon::wire::Request;
+
+		if !Keyboard::Web.is_pc() {
+			return;
+		}
+		let (mut app, sent) = web_window();
+		let id = app.session.focus_id().unwrap();
+		let input = app.stage.grid(&app.ui, id).unwrap().input();
+		app.ui.focus(input);
+		let ctrl = |app: &mut Tern, c| {
+			let key = Key::Char(c);
+			web_down(app, key, key.us_physical().0, true, false)
+		};
+		sent.lock().clear();
+		for c in ['c', 'a', 'd', 'l', 'v'] {
+			assert!(ctrl(&mut app, c), "Ctrl+{c}");
+		}
+		let bytes: Vec<_> = sent
+			.lock()
+			.iter()
+			.flat_map(|r| match r {
+				Request::Input { bytes, .. } => bytes.as_ref(),
+				_ => &[][..],
+			})
+			.copied()
+			.collect();
+		assert_eq!(bytes, b"\x03\x01\x04\x0c\x16");
+
+		let pane = app.session.pane_mut(id).unwrap();
+		pane
+			.term
+			.as_mut()
+			.unwrap()
+			.screen_mut()
+			.feed(b"\x1b[?5522h");
+		sent.lock().clear();
+		for text in ["first", "second"] {
+			assert!(!ctrl(&mut app, 'v'));
+			assert_eq!(app.input.paste, None);
+			assert!(app.paste(&ClipboardData { text: Some(text.into()), ..Default::default() }));
+		}
+		let sent = sent.lock();
+		let pastes: Vec<_> = sent
+			.iter()
+			.filter_map(|r| match r {
+				Request::Paste { text, .. } => Some(text.as_str()),
+				Request::Input { .. } => panic!("raw key sent to chat"),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(pastes, ["first", "second"]);
+	}
+
+	#[test]
+	fn web_recorded_digit_and_explicit_symbol_unbind_take_priority() {
+		if !Keyboard::Web.is_pc() {
+			return;
+		}
+		let mut settings = user(&[("ctrl+shift+?", one("unbind"))]);
+		let mods = Modifiers { primary: true, shift: true, ..Modifiers::default() };
+		let press = |key, code| KeyPress {
+			key: Key::Char(key),
+			mods,
+			physical: Physical { code, unshifted: None },
+		};
+		let digit = press('!', Code::Digit1);
+		let action = Action::Run(Command::NewTab);
+		bind(&mut settings, &[Shortcut::recorded(&digit).unwrap()], &action);
+		let app = Tern::new(crate::session::Session::new(settings, std::env::temp_dir(), true));
+		let (map, errors) = Keymap::on(Keyboard::Web, &app.session.settings, &PluginKeys::default());
+		assert!(errors.is_empty(), "{errors:?}");
+		let previous = CURRENT.replace(Rc::new(map));
+		assert_eq!(dispatch::resolve(&app, &digit), Some(dispatch::Resolved::Run(action)));
+		assert_eq!(dispatch::resolve(&app, &press('?', Code::Slash)), None);
 		CURRENT.set(previous);
 	}
 

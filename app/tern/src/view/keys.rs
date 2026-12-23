@@ -453,21 +453,10 @@ fn chords(press: &KeyPress) -> impl Iterator<Item = Shortcut> {
 		}),
 		_ => None,
 	};
-	// Browsers can't query the unshifted layout. Try the base key last
-	// when both the symbol and its position agree with the US pair (⇧[ is
-	// `{`), without overriding a binding for the character actually typed.
-	let base = if let Key::Char(c) = press.key
-		&& press.mods.shift
-		&& press.physical.unshifted.is_none()
-		&& c.is_ascii_punctuation()
-		&& let Some((code, base)) = Code::us_key(c)
-		&& code == press.physical.code
-		&& base != c
-	{
-		Some(Shortcut { key: Key::Char(base), mods: Modifiers { alt_right: false, ..press.mods } })
-	} else {
-		None
-	};
+	// Try the recorder's inferred base only after the actual symbol.
+	let base = press
+		.shifted_base()
+		.map(|c| Shortcut { key: Key::Char(c), mods: Modifiers { alt_right: false, ..press.mods } });
 	Shortcut::pressed(press).chain(typed).chain(base)
 }
 
@@ -494,12 +483,16 @@ fn first(
 ) -> (Option<Resolved>, Sequence) {
 	for chord in chords(press) {
 		let keys = [chord];
-		if let Some(action) = keymap.get(&keys).iter().find(|a| here(a)) {
+		let binding = keymap.binding(&keys);
+		if let Some(action) = binding.unwrap_or_default().iter().find(|a| here(a)) {
 			return (Some(Resolved::Run(action.clone())), Sequence::default());
 		}
 		if keymap.starts(&keys) {
 			let after = Sequence { keys: keys.to_vec(), repeat_until: None };
 			return (Some(Resolved::Sequence(None)), after);
+		}
+		if matches!(binding, Some([])) {
+			break;
 		}
 	}
 	(None, Sequence::default())
@@ -529,8 +522,9 @@ fn next(
 	for chord in chords(press) {
 		let mut keys = seq.keys.clone();
 		keys.push(chord);
-		let ran = keymap
-			.get(&keys)
+		let binding = keymap.binding(&keys);
+		let ran = binding
+			.unwrap_or_default()
 			.iter()
 			.find(|a| (!repeating || repeats(a)) && here(a));
 		if let Some(action) = ran {
@@ -543,6 +537,9 @@ fn next(
 		}
 		if !repeating && keymap.starts(&keys) {
 			return Some((Resolved::Sequence(None), Sequence { keys, repeat_until: None }));
+		}
+		if matches!(binding, Some([])) {
+			break;
 		}
 	}
 	(!repeating).then(|| (Resolved::Sequence(None), Sequence::default()))
@@ -1324,6 +1321,39 @@ pub(super) fn publish(app: &mut Tern) {
 	super::surface::sync_tray_keys(app);
 }
 
+/// A PC browser supplies the clipboard on `paste`, not on keydown.
+/// Preventing the key cancels that event; running Paste here would read
+/// the previous clipboard. Keep sequences, other bindings and a shell's
+/// literal Ctrl+V on their normal paths.
+pub(super) fn browser_paste(doc: &Document, press: &KeyPress) -> bool {
+	let m = press.mods;
+	if m.alt || m.secondary || !(m.primary || m.shift) {
+		return false;
+	}
+	let paste = match press.latin_key() {
+		Key::Char('v' | 'V') => m.primary,
+		Key::Other(Code::Insert) => m.shift && !m.primary,
+		_ => false,
+	};
+	if !paste || keymap::keyboard() != Keyboard::Web || !Keyboard::Web.is_pc() {
+		return false;
+	}
+	let Some(ctx) = KeyContext::current(doc) else {
+		return false;
+	};
+	match ctx.resolve(doc, press) {
+		Some(Resolved::Run(Action::Run(Command::Paste) | Action::Edit(EditCommand::Paste))) => true,
+		None => {
+			ctx.composer.takes(press)
+				|| (doc
+					.focused()
+					.is_some_and(|n| doc.has_class(n, super::screen::INPUT_CLASS))
+					&& !unbound(press))
+		},
+		_ => false,
+	}
+}
+
 /// Whether Tern's keymap takes `press` where focus is in `doc`, as the
 /// window's keydown listener does after the focused element left it
 /// ([`keydown_app`]): a view or screen that passes a key on to the window
@@ -1733,6 +1763,9 @@ fn keydown_event(doc: &mut Document, ev: &mut Event) {
 		&& KeyContext::current(doc)
 			.is_some_and(|ctx| ctx.yields(&press, ctx.resolve(doc, &press).as_ref()))
 	{
+		return;
+	}
+	if browser_paste(doc, &press) {
 		return;
 	}
 	if claims(doc, &press) {

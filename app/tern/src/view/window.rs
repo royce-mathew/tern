@@ -1378,6 +1378,21 @@ fn ask_paste(app: &mut Tern) {
 /// Markdown, a grid ([`paste`]). Whether one took it; else the window
 /// pastes the text into the focused field.
 fn paste_doc(app: &mut Tern, clipboard: &dyn stencil_window::Clipboard) -> bool {
+	// A browser paste belongs to the screen's input, not a field over it.
+	if super::keymap::keyboard() == Keyboard::Web
+		&& Keyboard::Web.is_pc()
+		&& app
+			.ui
+			.focused()
+			.is_some_and(|n| app.ui.has_class(n, super::screen::INPUT_CLASS))
+	{
+		if super::screen::drives(app)
+			&& let Some(text) = clipboard.text().filter(|t| !t.is_empty())
+		{
+			super::screen::paste(app, &text);
+		}
+		return true;
+	}
 	if super::canvas::takes_paste(app) && super::canvas::paste(app, clipboard) {
 		return true;
 	}
