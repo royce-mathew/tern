@@ -1133,9 +1133,29 @@ impl Keymap {
 		let spelled = prefix_spelled(keyboard, settings, errors);
 		let prefix = keybind_chord(keyboard, spelled).expect("the prefix parses");
 		let parse = |keys: &str| vec![keys.parse::<Shortcut>().expect("default shortcuts parse")];
-		let defaults = DEFAULTS.iter().filter_map(|(keys, action)| {
-			Some((default_keys(keyboard, keys, &prefix, Scope::Tern)?, action.clone()))
-		});
+		// On the web the browser's paste event supplies the fresh clipboard.
+		// Taking its keydown would cancel that event and read the last paste.
+		// Leave selection pastes, sequences and user overrides alone.
+		let browser = keyboard == Keyboard::Web && keyboard.is_pc();
+		let tern_keys = |keys: &str, action: &Action| {
+			let keys = default_keys(keyboard, keys, &prefix, Scope::Tern)?;
+			if browser
+				&& matches!(action, Action::Run(Command::Paste) | Action::Edit(EditCommand::Paste))
+				&& let [chord] = keys.as_slice()
+				&& chord.mods.shift
+				&& !chord.mods.alt
+				&& !chord.mods.secondary
+				&& matches!(
+					(chord.mods.primary, chord.key),
+					(true, Key::Char('v')) | (false, Key::Other(stencil_ui::Code::Insert))
+				) {
+				return None;
+			}
+			Some(keys)
+		};
+		let defaults = DEFAULTS
+			.iter()
+			.filter_map(|(keys, action)| Some((tern_keys(keys, action)?, action.clone())));
 		let editor = CodeChord::DEFAULTS
 			.iter()
 			.map(|&(k, c)| (parse(k), Action::Code(c)));
@@ -1184,10 +1204,10 @@ impl Keymap {
 		map.over(rows, Under::Dropped);
 		for table in presets::tables(settings.keymap) {
 			let rows = table.iter().flat_map(|&(keys, name)| {
-				let Some(keys) = default_keys(keyboard, keys, &prefix, Scope::Tern) else {
+				let action: Action = name.parse().expect("preset actions parse");
+				let Some(keys) = tern_keys(keys, &action) else {
 					return Vec::new();
 				};
-				let action: Action = name.parse().expect("preset actions parse");
 				// A preset's copy or paste key also copies or pastes where
 				// text is edited (editors, text fields), after its own
 				// action, as Tern's defaults do: the editor's command
@@ -2598,6 +2618,56 @@ mod tests {
 				);
 			},
 		}
+	}
+
+	#[test]
+	fn web_grid_leaves_paste_to_the_browser_and_switches_panes_on_shifted_brackets() {
+		use stencil_ui::{Code, InputEvent};
+
+		use crate::{
+			layout::Axis,
+			session::Session,
+			view::{Tern, keys},
+		};
+
+		if !Keyboard::Web.is_pc() {
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let settings = Settings { shell: "/bin/sh".into(), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, dir.path().into(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let left = app.session.focus_id().unwrap();
+		app.session.split(Axis::Row);
+		let right = app.session.focus_id().unwrap();
+		assert_ne!(left, right);
+		app.render();
+		let (map, _) = Keymap::on(Keyboard::Web, &app.session.settings, &PluginKeys::default());
+		let previous = CURRENT.replace(Rc::new(map));
+		let down = |app: &mut Tern, key, code, primary| {
+			let pane = app.session.focus_id().unwrap();
+			let input = app.stage.grid(&app.ui, pane).unwrap().input();
+			app.ui.focus(input);
+			keys::publish(app);
+			app.stage.lend_terms(&mut app.session);
+			let taken = app.ui.handle_input(InputEvent::KeyDown {
+				key,
+				mods: Modifiers { primary, shift: true, ..Modifiers::default() },
+				repeat: false,
+				physical: Physical { code, unshifted: None },
+			});
+			app.stage.reclaim_terms(&mut app.session);
+			app.drain_deferred();
+			taken
+		};
+		assert!(!down(&mut app, Key::Char('V'), Code::KeyV, true));
+		assert!(!down(&mut app, Key::Other(Code::Insert), Code::Insert, false));
+		assert_eq!(app.input.paste, None);
+		assert!(down(&mut app, Key::Char('{'), Code::BracketLeft, true));
+		assert_eq!(app.session.focus_id(), Some(left));
+		assert!(down(&mut app, Key::Char('}'), Code::BracketRight, true));
+		assert_eq!(app.session.focus_id(), Some(right));
+		CURRENT.set(previous);
 	}
 
 	#[test]

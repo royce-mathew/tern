@@ -453,7 +453,22 @@ fn chords(press: &KeyPress) -> impl Iterator<Item = Shortcut> {
 		}),
 		_ => None,
 	};
-	Shortcut::pressed(press).chain(typed)
+	// Browsers can't query the unshifted layout. Try the base key last
+	// when both the symbol and its position agree with the US pair (⇧[ is
+	// `{`), without overriding a binding for the character actually typed.
+	let base = if let Key::Char(c) = press.key
+		&& press.mods.shift
+		&& press.physical.unshifted.is_none()
+		&& c.is_ascii_punctuation()
+		&& let Some((code, base)) = Code::us_key(c)
+		&& code == press.physical.code
+		&& base != c
+	{
+		Some(Shortcut { key: Key::Char(base), mods: Modifiers { alt_right: false, ..press.mods } })
+	} else {
+		None
+	};
+	Shortcut::pressed(press).chain(typed).chain(base)
 }
 
 /// Whether `press` is a chord the keymap unbinds on purpose
@@ -2091,6 +2106,37 @@ mod tests {
 			..Default::default()
 		};
 		Keymap::new(&settings, &PluginKeys::default()).0
+	}
+
+	#[test]
+	fn shifted_symbols_fall_back_only_on_matching_keys_with_unknown_layout() {
+		let map = Keymap::defaults(&crate::settings::Settings::default(), &PluginKeys::default());
+		let mut press = KeyPress {
+			key:      Key::Char('?'),
+			mods:     Modifiers { primary: true, shift: true, ..NONE },
+			physical: Physical { code: Code::Slash, unshifted: None },
+		};
+		let runs = |press: &KeyPress| first(&map, press, |_| true).0;
+		if Keyboard::HOST.is_pc() {
+			for (code, symbol, command) in [
+				(Code::Slash, '?', Command::InsertPath),
+				(Code::Comma, '<', Command::MoveTabLeft),
+				(Code::Period, '>', Command::MoveTabRight),
+				(Code::Backquote, '~', Command::NewShellBlock),
+				(Code::Semicolon, ':', Command::PipStashAll),
+				(Code::Backslash, '|', Command::ToggleTabOrientation),
+			] {
+				press.key = Key::Char(symbol);
+				press.physical.code = code;
+				assert_eq!(runs(&press), Some(Resolved::Run(Action::Run(command))));
+			}
+		}
+		press.key = Key::Char('{');
+		press.physical.code = Code::Digit7;
+		let bracket = |p: &KeyPress| chords(p).any(|chord| chord.key == Key::Char('['));
+		assert!(!bracket(&press));
+		press.physical = Physical { code: Code::BracketLeft, unshifted: Some('ü') };
+		assert!(!bracket(&press));
 	}
 
 	#[test]
