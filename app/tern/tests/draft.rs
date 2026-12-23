@@ -24,7 +24,7 @@ const CARET: usize = 90;
 
 /// omp's ⌃G (Ctrl+G) as this host's keyboard reports it: ⌃, the harness's
 /// `Control`, on Apple keyboards; Ctrl is `primary`, its `Meta`, on PCs.
-const CTRL_G: &str = if stencil_termview::Keyboard::HOST.is_pc() {
+const CTRL_G: &str = if matches!(stencil_ui::Keymap::HOST, stencil_ui::Keymap::Pc) {
 	"key Meta+g"
 } else {
 	"key Control+g"

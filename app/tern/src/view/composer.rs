@@ -115,7 +115,7 @@ use crate::session::{Pane, WakeInput};
 
 /// The text-field command `key` with `m` is on `keyboard`, for the keys the
 /// composer may take ([`apple_command`], [`pc_command`]).
-const fn command(keyboard: Keyboard, key: Key, m: Modifiers) -> Option<EditCommand> {
+fn command(keyboard: Keyboard, key: Key, m: Modifiers) -> Option<EditCommand> {
 	match keyboard {
 		Keyboard::Swapped if m.alt && !m.primary && !m.secondary => apple_command(key, m),
 		_ if keyboard.is_pc() => pc_command(key, m),

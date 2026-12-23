@@ -52,10 +52,8 @@ pub enum Keyboard {
 	/// Linux and Android: `primary` is Ctrl, `secondary` the Super (Meta) key;
 	/// `AltGr` is a level of its own (no modifier the grid sees).
 	Linux,
-	/// The web client, whose host picks Apple's or the PC convention per
-	/// browser at run time, out of the app's sight: modifiers are taken as
-	/// reported (`primary` the shortcut key, as on Apple keyboards), Alt is
-	/// always Alt, and Ctrl+Shift+C / V copy and paste.
+	/// The web client: the browser's platform determines whether `primary`
+	/// is Ctrl or ⌘. Alt is always Alt.
 	Web,
 	/// macOS read as on PCs, for Ctrl and ⌘ swapped system-wide (Karabiner,
 	/// Modifier Keys): `primary` is the Ctrl key, `secondary` ⌘; Option types or
@@ -91,20 +89,23 @@ impl Keyboard {
 	}
 
 	/// Whether it reports Ctrl as `primary` and the Windows/Super key as
-	/// `secondary` (Windows, Linux, [`Keyboard::Swapped`]).
-	pub const fn is_pc(self) -> bool {
-		matches!(self, Self::Windows | Self::Linux | Self::Swapped)
+	/// `secondary` (including a PC browser and [`Keyboard::Swapped`]).
+	pub fn is_pc(self) -> bool {
+		self.keymap() == Keymap::Pc
 	}
 
-	/// The conventions its [`Modifiers`] follow: the PC's where it reports
-	/// Ctrl as `primary` ([`Keyboard::is_pc`]), else Apple's (the web
-	/// client's modifiers are taken as reported). [`Modifiers::physical`]
-	/// reads the physical keys by it, [`Held::modifiers`] reports them.
-	pub const fn keymap(self) -> Keymap {
-		if self.is_pc() {
-			Keymap::Pc
-		} else {
-			Keymap::Apple
+	/// The convention [`Held::modifiers`] used to report the keys, so
+	/// [`Modifiers::physical`] can recover them. On the web this follows
+	/// the browser, not the machine running the terminal.
+	#[cfg_attr(
+		not(wasm),
+		expect(clippy::missing_const_for_fn, reason = "the web client reads the browser")
+	)]
+	pub fn keymap(self) -> Keymap {
+		match self {
+			Self::Apple => Keymap::Apple,
+			Self::Windows | Self::Linux | Self::Swapped => Keymap::Pc,
+			Self::Web => stencil_kit::shortcut_keymap(),
 		}
 	}
 }
@@ -346,7 +347,7 @@ fn key_event(key: TermKey, mods: Mods, base: Option<char>) -> KeyEvent<'static> 
 /// The terminal modifiers of a UI event, its `mods` as `keyboard` reports
 /// them: the Shift, Control and Alt keys held (⌘ and the Windows/Super key
 /// are never encoded).
-pub const fn term_mods(keyboard: Keyboard, mods: Modifiers) -> Mods {
+pub fn term_mods(keyboard: Keyboard, mods: Modifiers) -> Mods {
 	encoded(mods.physical(keyboard.keymap()))
 }
 

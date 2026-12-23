@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- In Windows and Linux browsers, Ctrl+C and other plain Ctrl chords reach the terminal program, and Tern shortcuts use Ctrl+Shift
+
 ## 1.0.3
 
 ### Added

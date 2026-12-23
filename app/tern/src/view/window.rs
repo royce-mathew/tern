@@ -559,7 +559,7 @@ fn chord_accelerator(chord: &stencil_ui::Shortcut) -> Option<Accelerator> {
 /// twice: the shortcut key's for `primary` (⌘, a PC's Ctrl), and for
 /// `secondary` the Control key on Apple keyboards, the Windows or Super key on
 /// PCs.
-const fn double_tap(flag: Modifiers) -> Option<Accelerator> {
+fn double_tap(flag: Modifiers) -> Option<Accelerator> {
 	let pc = Keyboard::HOST.is_pc();
 	Accelerator::double_tap(AccelMods {
 		shortcut: flag.primary,

@@ -1873,11 +1873,7 @@ fn caps_on(keyboard: Keyboard, keys: &[Shortcut]) -> Vec<Cow<'static, str>> {
 /// the browser, not the daemon. A Mac with Ctrl and ⌘ swapped still draws
 /// its Ctrl key as ⌘.
 pub(super) fn names_keys(keyboard: Keyboard) -> bool {
-	match keyboard {
-		Keyboard::Windows | Keyboard::Linux => true,
-		Keyboard::Apple | Keyboard::Swapped => false,
-		Keyboard::Web => stencil_kit::shortcut_keymap() == stencil_ui::Keymap::Pc,
-	}
+	keyboard.is_pc() && keyboard != Keyboard::Swapped
 }
 
 /// `shortcut` as keycaps on `keyboard`: macOS's glyphs in its order on
@@ -2584,12 +2580,23 @@ mod tests {
 	}
 
 	#[test]
-	fn web_shortcut_labels_follow_the_viewer_without_changing_the_binding() {
-		let chord = keys("cmd+enter");
-		let caps = caps_on(Keyboard::Web, &chord);
+	fn web_shortcuts_and_labels_follow_the_viewer() {
+		let (map, _) = Keymap::on(Keyboard::Web, &Settings::default(), &PluginKeys::default());
+		let keys = map
+			.keys(&Action::Run(Command::NewTab))
+			.next()
+			.expect("bound");
+		let caps = caps_on(Keyboard::Web, keys);
 		match stencil_kit::shortcut_keymap() {
-			stencil_ui::Keymap::Apple => assert_eq!(caps, ["⌘", "↵"]),
-			stencil_ui::Keymap::Pc => assert_eq!(caps, ["Ctrl", "Enter"]),
+			stencil_ui::Keymap::Apple => assert_eq!(caps, ["⌘", "T"]),
+			stencil_ui::Keymap::Pc => {
+				assert_eq!(caps, ["Ctrl", "Shift", "T"]);
+				assert_eq!(pc(&map, Key::Char('d'), false, true, false, false), None);
+				assert_eq!(
+					pc(&map, Key::Char('D'), true, true, false, false),
+					run(Command::SplitRight)
+				);
+			},
 		}
 	}
 

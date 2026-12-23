@@ -117,29 +117,9 @@ pub struct Released {
 	pub lifted: bool,
 }
 
-/// The modifier-event keymap; web keyboards use the browser's platform.
-#[cfg(wasm)]
-fn physical_keymap(keyboard: Keyboard) -> Keymap {
-	if keyboard == Keyboard::Web {
-		stencil_platform::browser_keymap()
-	} else {
-		keyboard.keymap()
-	}
-}
-
-/// The keymap the local platform uses to report modifier events.
-#[cfg(not(wasm))]
-const fn physical_keymap(keyboard: Keyboard) -> Keymap {
-	keyboard.keymap()
-}
-
 /// The shortcut convention of the viewer's keyboard.
-#[cfg_attr(
-	not(wasm),
-	expect(clippy::missing_const_for_fn, reason = "the web client's version reads the browser")
-)]
 pub(super) fn convention(keyboard: Keyboard) -> Convention {
-	match physical_keymap(keyboard) {
+	match keyboard.keymap() {
 		Keymap::Apple => Convention::Mac,
 		Keymap::Pc => Convention::Pc,
 	}
@@ -148,12 +128,8 @@ pub(super) fn convention(keyboard: Keyboard) -> Convention {
 /// The modifier keys `m` holds on `keyboard`, as the protocol carries them:
 /// by the physical key, not its role, so Ctrl (a PC's `primary`, a Mac's
 /// `secondary`) is Control and ⌘ or the Windows/Super key Meta.
-#[cfg_attr(
-	not(wasm),
-	expect(clippy::missing_const_for_fn, reason = "the web client's version reads the browser")
-)]
 fn mods(m: Modifiers, keyboard: Keyboard) -> Mods {
-	let held = m.physical(physical_keymap(keyboard));
+	let held = m.physical(keyboard.keymap());
 	let mut bits = 0;
 	if held.shift {
 		bits |= Mods::SHIFT.0;
