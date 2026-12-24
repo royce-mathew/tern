@@ -451,9 +451,14 @@ fn gesture(shared: &Shared, event: &web_sys::Event, phase: ScrollPhase) {
 	shared.dispatch_all([magnify, rotate].into_iter().flatten());
 }
 
-/// Whether the IME owns this key event (composition in progress).
-fn composing(event: &KeyboardEvent) -> bool {
-	event.is_composing() || event.key_code() == IME_KEY_CODE
+/// Text input delivers IME and AltGr characters through `input`. Do not
+/// dispatch the same press as a shortcut. Raw keyboard views have no caret.
+fn text_key(shared: &Shared, event: &KeyboardEvent) -> bool {
+	event.is_composing()
+		|| event.key_code() == IME_KEY_CODE
+		|| (shared.caret.get().is_some()
+			&& shared.keymap == crate::Keymap::Pc
+			&& input::alt_graph_text(event))
 }
 
 /// Key-down: [`Event::Key`] first, then (unconsumed) the installed menu's
@@ -462,7 +467,7 @@ fn composing(event: &KeyboardEvent) -> bool {
 /// everything else unconsumed falls through to the browser.
 fn key_down(shared: &Shared, event: &web_sys::Event) {
 	let event: &KeyboardEvent = event.unchecked_ref();
-	if composing(event) {
+	if text_key(shared, event) {
 		return;
 	}
 	let key = input::key(event, shared.keymap);
@@ -567,7 +572,7 @@ fn browser_clipboard_key(command: &Command, key: Key, mods: Modifiers) -> bool {
 /// Key-up: [`Event::Key`] with `down: false`.
 fn key_up(shared: &Shared, event: &web_sys::Event) {
 	let event: &KeyboardEvent = event.unchecked_ref();
-	if composing(event) {
+	if text_key(shared, event) {
 		return;
 	}
 	let key = input::key(event, shared.keymap);

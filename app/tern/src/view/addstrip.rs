@@ -93,7 +93,7 @@ pub fn mount(ui: &mut Document, button: NodeId, icon: IconHandle, strip: NodeId)
 		let btn = ui.create(Tag::Button);
 		ui.append(strip, btn);
 		ui!(patch ui, btn =>
-			<button class="icon-btn tb-blk" style:--i={i} aria-label={name.clone()} title={title(&name, command)}
+			<button class="icon-btn tb-blk" style:--i={i} aria-label={name.clone()}
 				on:pointerdown={move |doc, ev| {
 					let ev = ev.clone();
 					super::defer_tracked(doc, move |app| panedrag::arm(app, Dragged::Block(command), &ev));
@@ -134,9 +134,30 @@ pub const fn is_open(app: &Tern) -> bool {
 	app.tabbar.add.open
 }
 
+/// Refresh the shortcuts on the retained strip, including the button that
+/// changes from New tab to the lead block while the strip is open.
+pub(super) fn sync_titles(app: &mut Tern, terminal: bool) {
+	let add = &app.tabbar.add;
+	let (Some(button), Some(strip)) = (add.button, add.strip) else {
+		return;
+	};
+	let label = if add.open {
+		let (key, lead) = LEAD;
+		title(&tr!(key), lead, terminal)
+	} else {
+		Command::NewTab.pane_title(terminal)
+	};
+	app.ui.set_attr(button, "title", label);
+	for (i, &(key, command)) in BLOCKS[1..].iter().enumerate() {
+		let child = app.ui.children(strip)[i];
+		app.ui
+			.set_attr(child, "title", title(&tr!(key), command, terminal));
+	}
+}
+
 /// A block's tooltip: its name, with its command's keys when it has some.
-fn title(name: &str, command: Command) -> String {
-	let keys = command.shortcut();
+fn title(name: &str, command: Command, terminal: bool) -> String {
+	let keys = command.pane_shortcut(terminal);
 	if keys.is_empty() {
 		name.to_owned()
 	} else {
@@ -276,7 +297,8 @@ fn open(app: &mut Tern, hovered: bool) {
 	app.ui.remove_attr(strip, "inert");
 	app.ui.set_attr(button, "aria-expanded", "true");
 	app.ui.set_attr(button, "aria-label", name.clone());
-	app.ui.set_attr(button, "title", title(&name, lead));
+	app.ui
+		.set_attr(button, "title", title(&name, lead, super::tabbar::terminal_keys(&app.session)));
 	app.ui
 		.show_top_layer(strip, LayerTier::Popover, InputTrap::None);
 	app.ui.set_layer_light_dismiss(strip, Some(button));
@@ -310,7 +332,11 @@ fn close(app: &mut Tern) {
 	app.ui.set_attr(button, "aria-expanded", "false");
 	app.ui
 		.set_attr(button, "aria-label", tr!("stage.addstrip.new_tab"));
-	app.ui.set_attr(button, "title", Command::NewTab.title());
+	app.ui.set_attr(
+		button,
+		"title",
+		Command::NewTab.pane_title(super::tabbar::terminal_keys(&app.session)),
+	);
 	let add = &mut app.tabbar.add;
 	add.open = false;
 	add.hovered = false;

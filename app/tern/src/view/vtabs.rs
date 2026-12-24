@@ -155,6 +155,7 @@ struct Row {
 	/// its shortcut and number pick); `None` for a tab they leave out
 	/// (another session's, unless the numbers run through every session).
 	nth:      Option<usize>,
+	terminal: bool,
 	/// What its focused pane's agent says it is doing, while
 	/// [`Settings::tab_activity`](crate::settings::Settings) shows it.
 	activity: Option<String>,
@@ -427,6 +428,7 @@ fn groups(
 	picked: &[u64],
 ) -> Vec<Group> {
 	let global = s.numbers_globally();
+	let terminal = tabbar::terminal_keys(s);
 	// The tabs of the sessions listed so far: where the next session's
 	// numbers start while they run through every session.
 	let mut listed = 0;
@@ -468,6 +470,7 @@ fn groups(
 						named,
 						labels: s.tab_labels(tab),
 						nth: (global || current).then_some(first + nth),
+						terminal,
 						activity: s
 							.settings
 							.tab_activity
@@ -753,17 +756,18 @@ fn render(ui: &mut Document, list: NodeId, heads: &[Head], groups: &[Group], emp
 
 fn patch_row(doc: &mut Document, root: NodeId, row: &Row) {
 	tabrow::patch(doc, root, tabrow::Row {
-		tab:     row.tab,
-		title:   &row.title,
-		named:   row.named,
-		labels:  &row.labels,
-		color:   row.color,
-		limits:  &row.limits,
-		deck:    &row.deck,
-		on:      row.on,
-		picked:  row.picked,
-		nth:     row.nth,
-		content: tabrow::Content::Vertical {
+		tab:      row.tab,
+		title:    &row.title,
+		named:    row.named,
+		labels:   &row.labels,
+		color:    row.color,
+		limits:   &row.limits,
+		deck:     &row.deck,
+		on:       row.on,
+		picked:   row.picked,
+		nth:      row.nth,
+		terminal: row.terminal,
+		content:  tabrow::Content::Vertical {
 			hits:     &row.hits,
 			activity: row.activity.as_deref().unwrap_or_default(),
 		},

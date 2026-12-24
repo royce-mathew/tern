@@ -25,13 +25,25 @@ pub fn toggle(app: &mut Tern) {
 		return;
 	}
 	if !app.session.can_float(id) {
+		let terminal = crate::view::tabbar::terminal_keys(&app.session);
+		let shortcut = |command: Command, usual| {
+			if !terminal {
+				return command_label(command, usual);
+			}
+			let keys = command.pane_shortcut(true);
+			if keys.is_empty() {
+				"no key".to_owned()
+			} else {
+				keys
+			}
+		};
 		stencil_kit::toast(
 			&mut app.ui,
 			&tr!("blocks.pip.picture_in_picture_needs_a_second_block"),
 			&tr!(
 				"blocks.pip.split_first_d_then_p_floats_a_block_over",
-				split = command_label(Command::SplitRight, "cmd+d"),
-				pip = command_label(Command::Pip, "ctrl+cmd+p"),
+				split = shortcut(Command::SplitRight, "cmd+d"),
+				pip = shortcut(Command::Pip, "ctrl+cmd+p"),
 			),
 		);
 		return;
@@ -333,6 +345,8 @@ pub fn pip_menu(app: &mut Tern, id: u64, invoker: Option<NodeId>, x: f32, y: f32
 	let Some(p) = app.session.pip(id).cloned() else {
 		return;
 	};
+	let pane = app.session.pane(id);
+	let terminal = pane.is_some_and(|p| p.body.is_program());
 	let item = |label: Cow<'static, str>, icon: Icon, keys: String, f: Rc<dyn Fn(&mut Tern)>| {
 		MenuItem::new(label)
 			.lead(icon)
@@ -346,7 +360,7 @@ pub fn pip_menu(app: &mut Tern, id: u64, invoker: Option<NodeId>, x: f32, y: f32
 		item(
 			tr!("blocks.pip.focus"),
 			Icon::Expand,
-			Command::NextPane.shortcut(),
+			Command::NextPane.pane_shortcut(terminal),
 			Rc::new(move |app| {
 				app.session.focus(id);
 				app.render();
@@ -355,7 +369,7 @@ pub fn pip_menu(app: &mut Tern, id: u64, invoker: Option<NodeId>, x: f32, y: f32
 		item(
 			tr!("blocks.pip.return_to_split"),
 			Icon::PipExit,
-			Command::Pip.shortcut(),
+			Command::Pip.pane_shortcut(terminal),
 			Rc::new(move |app| {
 				app.session.focus(id);
 				dock_focused(app, None);
@@ -399,8 +413,7 @@ pub fn pip_menu(app: &mut Tern, id: u64, invoker: Option<NodeId>, x: f32, y: f32
 		}),
 	));
 	items.push(MenuItem::separator());
-	let pane = app.session.pane(id);
-	if pane.is_some_and(|p| p.body.is_program()) {
+	if terminal {
 		// Copy only over a selection (the grid's, or the chat's text); a
 		// chat stands over the terminal's scrollback and shell.
 		let grid = pane
@@ -420,7 +433,7 @@ pub fn pip_menu(app: &mut Tern, id: u64, invoker: Option<NodeId>, x: f32, y: f32
 			items.push(item(
 				command.label(),
 				command.icon(),
-				command.shortcut(),
+				command.pane_shortcut(terminal),
 				Rc::new(move |app| {
 					app.session.focus(id);
 					command.run(app);
@@ -432,7 +445,7 @@ pub fn pip_menu(app: &mut Tern, id: u64, invoker: Option<NodeId>, x: f32, y: f32
 	items.push(item(
 		tr!("core.menus.close"),
 		Icon::X,
-		Command::ClosePane.shortcut(),
+		Command::ClosePane.pane_shortcut(terminal),
 		Rc::new(move |app| {
 			crate::view::guard::close(app, crate::view::guard::Target::Pane(id));
 		}),
@@ -492,6 +505,25 @@ mod tests {
 
 	use super::{requested_size, sized, *};
 	use crate::{session::Session, settings::Settings};
+
+	#[test]
+	fn web_terminal_pip_hints_use_grid_shortcuts() {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		crate::view::keymap::with_web_defaults(|| {
+			app.session.split(crate::layout::Axis::Row);
+			let id = app.session.focus_id().unwrap();
+			toggle(&mut app);
+			pip_menu(&mut app, id, None, 200.0, 200.0);
+			let rows = app.ui.query_all(".pop .mi").unwrap();
+			let find = rows
+				.iter()
+				.map(|&row| app.ui.text_content(row))
+				.find(|text| text.starts_with(Command::Find.label().as_ref()))
+				.unwrap();
+			assert!(find.ends_with("Ctrl⇧F"), "{find}");
+		});
+	}
 
 	#[test]
 	fn i18n_sizing_errors_follow_the_active_locale() {

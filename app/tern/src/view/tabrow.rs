@@ -19,20 +19,21 @@ use crate::{limits::Limits, session::TabColor};
 /// locale can change shortcuts and accessible text without a session edit.
 #[derive(Default, PartialEq, Eq)]
 struct Props {
-	tab:    u64,
-	nth:    Option<usize>,
-	named:  bool,
-	color:  Option<TabColor>,
-	limits: Limits,
-	on:     bool,
-	picked: bool,
-	bar:    bool,
-	post:   bool,
-	peer:   u32,
-	headed: bool,
-	locale: u64,
+	tab:      u64,
+	nth:      Option<usize>,
+	terminal: bool,
+	named:    bool,
+	color:    Option<TabColor>,
+	limits:   Limits,
+	on:       bool,
+	picked:   bool,
+	bar:      bool,
+	post:     bool,
+	peer:     u32,
+	headed:   bool,
+	locale:   u64,
 	/// Its second line is its agent's activity, which its label speaks.
-	speaks: bool,
+	speaks:   bool,
 }
 
 /// The last projection on this particular button, not its position in the
@@ -67,7 +68,14 @@ pub(super) fn number(doc: &Document, root: NodeId) -> Option<usize> {
 }
 
 pub(super) fn keys(doc: &Document, root: NodeId) -> String {
-	number(doc, root).map_or_default(tabbar::hint)
+	number(doc, root).map_or_default(|n| {
+		let terminal = doc
+			.state::<Target>(root)
+			.expect("mounted tab")
+			.props
+			.terminal;
+		keymap::label(&tabbar::pane_caps(&keymap::Action::Tab(n), terminal))
+	})
 }
 
 enum Action {
@@ -175,17 +183,18 @@ pub(super) enum Content<'a> {
 }
 
 pub(super) struct Row<'a> {
-	pub tab:     u64,
-	pub title:   &'a str,
-	pub named:   bool,
-	pub labels:  &'a [String],
-	pub color:   Option<TabColor>,
-	pub limits:  &'a Limits,
-	pub deck:    &'a Deck,
-	pub on:      bool,
-	pub picked:  bool,
-	pub nth:     Option<usize>,
-	pub content: Content<'a>,
+	pub tab:      u64,
+	pub title:    &'a str,
+	pub named:    bool,
+	pub labels:   &'a [String],
+	pub color:    Option<TabColor>,
+	pub limits:   &'a Limits,
+	pub deck:     &'a Deck,
+	pub on:       bool,
+	pub picked:   bool,
+	pub nth:      Option<usize>,
+	pub terminal: bool,
+	pub content:  Content<'a>,
 }
 
 /// Updates a mounted button, returning whether its projection changed.
@@ -202,6 +211,7 @@ pub(super) fn patch(doc: &mut Document, root: NodeId, row: Row<'_>) -> bool {
 	let props = Props {
 		tab,
 		nth,
+		terminal: row.terminal,
 		named: row.named,
 		color: row.color,
 		limits: *row.limits,
@@ -373,6 +383,7 @@ mod tests {
 				on: true,
 				picked: false,
 				nth: Some(0),
+				terminal: true,
 				content: Content::Bar {
 					faces,
 					sub: "",

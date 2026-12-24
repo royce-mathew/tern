@@ -682,7 +682,9 @@ fn rows(settings: &Settings, plugins: &PluginCommands, plugin_keys: &PluginKeys)
 		.chain(keymap::DisasmChord::ALL.map(Action::Disasm))
 		.chain(plugins.keys().cloned().map(Action::Plugin))
 		.collect();
-	let bound = keymap.binds().iter().chain(defaults.binds());
+	let bound = keymap
+		.settings_bindings()
+		.chain(defaults.settings_bindings());
 	for action in bound.flat_map(|(_, actions)| actions).chain(&commands) {
 		// Send to cloud, cloud environments and the Workplane only in builds
 		// that offer them.
@@ -803,10 +805,10 @@ impl<'a> ByAction<'a, Vec<&'a [Shortcut]>> {
 	/// ([`Keymap::keys`]), read in one pass.
 	fn keys_of(keymap: &'a Keymap) -> Self {
 		let mut by = Self::default();
-		for (keys, actions) in keymap.binds() {
+		for (keys, actions) in keymap.settings_bindings() {
 			for action in actions {
 				let (list, _) = by.entry(action);
-				if list.last() != Some(&keys.as_slice()) {
+				if !list.contains(&keys.as_slice()) {
 					list.push(keys);
 				}
 			}
@@ -915,7 +917,7 @@ fn add(
 		caps.push(Cow::Borrowed("1–9"));
 	}
 	let caps = keymap::label(&caps);
-	if binds.iter().all(|(k, a)| keymap.get(k).contains(a)) {
+	if binds.iter().all(|(k, a)| keymap.already_bound(k, a)) {
 		return Err(tr!("prefs.keyboard.shortcut_already_bound", caps = caps.as_str()));
 	}
 	let prev = model.settings.keybinds.clone();
@@ -1011,9 +1013,8 @@ fn reset(doc: &mut Document, model: &mut TernPrefsModel, row: &Rc<Row>) {
 			let defaults = Keymap::defaults(settings, &model.plugin_keys);
 			let mut tabs: Vec<&Action> = Vec::new();
 			for action in now
-				.binds()
-				.iter()
-				.chain(defaults.binds())
+				.settings_bindings()
+				.chain(defaults.settings_bindings())
 				.flat_map(|(_, a)| a)
 			{
 				if matches!(action, Action::Tab(_)) && !tabs.contains(&action) {

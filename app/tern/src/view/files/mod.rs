@@ -779,13 +779,12 @@ fn sync_toggles(app: &mut Tern, open: bool) {
 	if app
 		.ui
 		.memo::<FilesPane, _>(bar, (open, stencil_i18n::revision()), |doc, bar| {
-			let title = toggle_title(open);
 			for button in doc
 				.query_all_in(bar, ".tn-files-t")
 				.expect("Files toggle selector")
 			{
 				ui!(patch doc, button =>
-					<button aria-pressed={if open { "true" } else { "false" }} title={title.as_str()}/>
+					<button aria-pressed={if open { "true" } else { "false" }}/>
 				);
 			}
 		}) {

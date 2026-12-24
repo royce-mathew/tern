@@ -165,6 +165,16 @@ pub fn unshifted(event: &KeyboardEvent) -> Option<char> {
 	printable(&event.key())
 }
 
+/// Windows can report AltGr as Ctrl+Alt. Only the DOM still knows that
+/// this was text, before `key` recovers the physical shortcut letter.
+pub(super) fn alt_graph_text(event: &KeyboardEvent) -> bool {
+	if !event.get_modifier_state("AltGraph") || event.meta_key() {
+		return false;
+	}
+	let key = event.key();
+	key == "Dead" || printable(&key).is_some()
+}
+
 /// The single printable character of a DOM `key` value.
 fn printable(key: &str) -> Option<char> {
 	let mut chars = key.chars();

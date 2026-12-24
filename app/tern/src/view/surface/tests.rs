@@ -145,6 +145,60 @@ fn double_left_reenters_the_tray_as_soon_as_an_agent_hands_back_focus() {
 	assert_eq!(&*written.lock(), b"a");
 }
 
+#[cfg(desktop)]
+#[test]
+fn web_ctrl_v_from_a_tray_card_pastes_fresh_data_to_chat() {
+	use stencil_termview::Keyboard;
+	use stencil_ui::Code;
+	use stencil_window::{ClipboardData, Doc};
+
+	use crate::{
+		daemon::wire::Request,
+		view::keymap::{
+			self,
+			tests::{web_down, web_window},
+		},
+	};
+
+	keymap::with_web_defaults(|| {
+		let (mut app, sent) = web_window();
+		let pane = app.session.focus_id().unwrap();
+		let recording = include_str!("../../../goldens/fixtures/omp-tray-viewing.jsonl");
+		let first = "1".parse().unwrap();
+		let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+		term
+			.screen_mut()
+			.feed(&replay(recording, None, Some(&first)).unwrap());
+		term.screen_mut().feed(b"\x1b[?5522h");
+		draw_frame(&mut app);
+		let grid = app.stage.grid_handle(pane).unwrap();
+		grid.with_grid(&mut app.ui, |grid, doc| {
+			grid.set_options(doc, stencil_termview::Options {
+				keyboard: Keyboard::Web,
+				..Default::default()
+			});
+		});
+		grid.focus(&mut app.ui);
+		press_key(&mut app, Key::Left);
+		press_key(&mut app, Key::Left);
+		assert!(in_tray(&app, pane));
+
+		// web_down publishes while the card, not the grid, has focus.
+		sent.lock().clear();
+		assert!(!web_down(&mut app, Key::Char('v'), Code::KeyV, true, false));
+		assert!(app.stage.grid(&app.ui, pane).unwrap().focused(&app.ui));
+		assert_eq!(app.input.paste, None);
+		assert!(app.paste(&ClipboardData { text: Some("fresh".into()), ..Default::default() }));
+		let sent = sent.lock();
+		let mut pastes = sent.iter().filter_map(|r| match r {
+			Request::Paste { text, .. } => Some(text.as_str()),
+			Request::Input { .. } => panic!("raw key sent to chat"),
+			_ => None,
+		});
+		assert!(pastes.by_ref().eq(["fresh"]));
+	});
+}
+
 /// A frame as Tern draws it: events, deferred work, then the keys it publishes.
 fn draw_frame(app: &mut Tern) {
 	app.render();

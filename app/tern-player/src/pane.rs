@@ -18,8 +18,10 @@ use stencil_term::{
 	CellSize, Config, Inbox, Link, RevealAt, Screen, SurfaceClock, SurfaceId, SurfaceMode, Terminal,
 	surface::EpochId,
 };
-use stencil_termview::{Align, Cover, Grid, GridHandle, Options, Target, TermSource};
-use stencil_ui::{Document, ItemsRevision, NodeId, Tag, css::Length, text::LineHeight};
+use stencil_termview::{Align, Cover, Grid, GridHandle, Keyboard, Options, Target, TermSource};
+use stencil_ui::{
+	Document, EventKind, ItemsRevision, Key, NodeId, Tag, css::Length, text::LineHeight,
+};
 use tern_surface::{
 	Chat, ChatWidth, Env, Hosts, Intro, Output, Place, Tags, View, view::TAB_WIDTH,
 };
@@ -99,10 +101,20 @@ pub struct Pane {
 impl Pane {
 	/// Mounts a pane showing `screen` into `stage`.
 	pub fn mount(doc: &mut Document, stage: NodeId, screen: Screen, dark: bool) -> Self {
+		Self::mount_with_options(doc, stage, screen, dark, options())
+	}
+
+	fn mount_with_options(
+		doc: &mut Document,
+		stage: NodeId,
+		screen: Screen,
+		dark: bool,
+		options: Options,
+	) -> Self {
 		let inbox = Inbox::new();
 		let term = Rc::new(RefCell::new(Terminal::remote(screen, Silent, &inbox)));
 		let source = Rc::clone(&term);
-		let (el, grid) = mount_grid(doc, stage, source);
+		let (el, grid) = mount_grid(doc, stage, source, options);
 		let mut pane =
 			Self { term, inbox, el, grid, views: Views::default(), dark, sized: None, measured: None };
 		pane.size(doc);
@@ -163,10 +175,7 @@ impl Pane {
 
 	/// Copies the grid's current selection, returning whether it copied.
 	pub fn copy(&self, doc: &mut Document) -> bool {
-		self
-			.grid
-			.with(doc, |grid, doc, term| grid.copy(doc, term.as_deref()))
-			.unwrap_or(false)
+		copy(self.grid, doc)
 	}
 
 	/// The measured cell (CSS px), once the grid measured it.
@@ -313,16 +322,76 @@ fn size_el(doc: &mut Document, el: NodeId, sized: &mut Option<Size>, n: Size) {
 
 /// Mounts a pane element in `stage` and a grid with Tern's options filling
 /// it.
-fn mount_grid(doc: &mut Document, stage: NodeId, source: TermSource) -> (NodeId, GridHandle) {
+fn mount_grid(
+	doc: &mut Document,
+	stage: NodeId,
+	source: TermSource,
+	options: Options,
+) -> (NodeId, GridHandle) {
 	let el = doc.create(Tag::Div);
 	doc.add_class(el, "tp-pane");
 	doc.append(stage, el);
-	let grid = GridHandle::mount(doc, el, source);
-	grid.with_grid(doc, |grid, doc| {
-		grid.set_options(doc, options());
+	let handle = GridHandle::mount(doc, el, source);
+	handle.with_grid(doc, |grid, doc| {
+		// A replay has no program to interrupt. Copy before the grid sends
+		// a PC browser's Ctrl+C to Silent, but leave surface inputs alone.
+		if options.keyboard == Keyboard::Web {
+			let input = grid.input();
+			doc.on_capture_event(handle.root(), EventKind::KeyDown, move |doc, ev| {
+				if ev.target == input
+					&& let Some(press) = ev.key_press()
+					&& Keyboard::Web.web_ctrl_letter(&press)
+					&& matches!(press.latin_key(), Key::Char('c' | 'C'))
+					&& copy(handle, doc)
+				{
+					ev.prevent();
+					ev.stop();
+				}
+			});
+		}
+		grid.set_options(doc, options);
 		grid.set_font(doc, FONT);
 	});
-	(el, grid)
+	(el, handle)
+}
+
+fn copy(handle: GridHandle, doc: &mut Document) -> bool {
+	handle
+		.with(doc, |grid, doc, term| grid.copy(doc, term.as_deref()))
+		.unwrap_or(false)
+}
+
+#[test]
+fn web_ctrl_c_copies_selected_replay_cells() {
+	use stencil_ui::{HostRequest, InputEvent, Modifiers, Physical, Plugin};
+
+	<stencil_effects::Effects as Plugin>::register();
+	<stencil_kit::Kit as Plugin>::register();
+	let mut doc = Document::new();
+	let stage = doc.body();
+	let mut pane = Pane::mount_with_options(
+		&mut doc,
+		stage,
+		Screen::with_config(80, 24, config()),
+		true,
+		Options { keyboard: Keyboard::Web, ..options() },
+	);
+	pane.feed(b"$ ls\r\nfile", 0);
+	pane.grid.focus(&mut doc);
+	pane.term.borrow_mut().screen_mut().select((0, 2), (1, 3));
+	assert!(doc.handle_input(InputEvent::KeyDown {
+		key:      Key::Char('c'),
+		mods:     Modifiers { primary: true, ..Modifiers::default() },
+		repeat:   false,
+		physical: Physical::default(),
+	}));
+	let mut requests = Vec::new();
+	doc.drain_host_requests(&mut requests);
+	assert!(
+		requests
+			.iter()
+			.any(|r| matches!(r, HostRequest::Clipboard { text, .. } if text == "ls\nfile"))
+	);
 }
 
 /// What a view of the pane's surfaces syncs and fits with: Tern's default

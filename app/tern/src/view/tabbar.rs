@@ -67,6 +67,7 @@
 
 use std::{
 	f64::consts::{FRAC_PI_2, PI},
+	rc::Rc,
 	slice,
 	sync::LazyLock,
 };
@@ -309,6 +310,8 @@ pub struct Tabbar {
 	bar:            NodeId,
 	/// `.tb-tabs`, the strip's focus, drag and layout owner.
 	tabs:           NodeId,
+	/// The retained toolbar's last shortcut context.
+	hints:          Option<(Rc<keymap::Keymap>, bool, bool, u64)>,
 	/// Where the pointer last moved to (viewport px): a move to the same
 	/// place is no move ([`moved`]).
 	pointer:        Option<Vec2>,
@@ -508,9 +511,20 @@ pub fn active_title(app: &Tern) -> Option<String> {
 	Some(app.ui.text_content(child(&app.ui, text, "nm")))
 }
 
-/// Tab `index`'s shortcut from the keymap, empty past the numbered tabs.
-pub fn hint(index: usize) -> String {
-	keymap::shown_label(&keymap::Action::Tab(index))
+/// Only a web grid has a separate set of window shortcuts. Use the
+/// selected pane, not the control that temporarily took keyboard focus.
+pub(super) fn terminal_keys(s: &Session) -> bool {
+	keymap::current().web_grid.is_some() && s.focused().is_some_and(|p| p.body.is_program())
+}
+
+pub(super) fn pane_caps(
+	action: &keymap::Action,
+	terminal: bool,
+) -> Vec<std::borrow::Cow<'static, str>> {
+	if terminal && let Some(keys) = keymap::current().grid_caps(action) {
+		return keys;
+	}
+	keymap::shown_caps(action)
 }
 
 /// A tab's `title` in the tab bar and the vertical list.
@@ -903,49 +917,48 @@ pub fn mount(app: &mut Tern) {
 			<div ref={&mut inner} class="tb-in" retain="fragment">
 				<div class="tb-lead"/>
 				<div ref={&mut tabs} class="tb-tabs"/>
-				<button ref={&mut add} class="icon-btn tb-row tb-add" title={Command::NewTab.title()} aria-label={stencil_i18n::tr!("core.tabbar.new_tab")}
+				<button ref={&mut add} class="icon-btn tb-row tb-add" aria-label={stencil_i18n::tr!("core.tabbar.new_tab")}
 					on:click={|doc, ev| {
 						let mut cloned = ev.clone();
 						super::defer(doc, move |app| super::addstrip::click(app, &mut cloned));
 					}}>
-					<i:plus ref={&mut add_icon}/><span class="lbl">{stencil_i18n::tr!("core.tabbar.new_tab")}</span><Kbds keys={&Command::NewTab.keys()}/>
+					<i:plus ref={&mut add_icon}/><span class="lbl">{stencil_i18n::tr!("core.tabbar.new_tab")}</span><Kbds props={Kbds::default()}/>
 				</button>
 				<div ref={&mut blocks} class="tb-blocks" role="toolbar" aria-label={stencil_i18n::tr!("core.tabbar.new_tab_with")}/>
-				<button class="icon-btn tb-row tb-files tn-files-t" title={super::files::toggle_title(files)} aria-label={stencil_i18n::tr!("core.tabbar.files")}
+				<button class="icon-btn tb-row tb-files tn-files-t" aria-label={stencil_i18n::tr!("core.tabbar.files")}
 					aria-pressed={if files { "true" } else { "false" }}
 					on:click={|doc, _| super::defer(doc, |app| Command::Files.run(app))}>
-					<i:files/><span class="lbl">{stencil_i18n::tr!("core.tabbar.files")}</span><Kbds keys={&Command::Files.keys()}/>
+					<i:files/><span class="lbl">{stencil_i18n::tr!("core.tabbar.files")}</span><Kbds props={Kbds::default()}/>
 				</button>
-				<button class="icon-btn tb-row tb-set" title={Command::Preferences.title()}
+				<button class="icon-btn tb-row tb-set"
 					aria-label={stencil_i18n::tr!("core.tabbar.settings")} aria-pressed="false"
 					on:click={|doc, _| super::defer(doc, toggle_prefs)}>
-					<i:gear/><span class="lbl">{stencil_i18n::tr!("core.tabbar.settings")}</span><Kbds keys={&Command::Preferences.keys()}/>
+					<i:gear/><span class="lbl">{stencil_i18n::tr!("core.tabbar.settings")}</span><Kbds props={Kbds::default()}/>
 				</button>
 				<span class="tb-sp"/>
 				<button class="tb-cmd" aria-label={stencil_i18n::tr!("core.tabbar.run_a_command")}
 					on:click={|doc, _| super::defer(doc, |app| palette::open(app))}>
 					<i:search/><span class="lbl">{stencil_i18n::tr!("core.tabbar.run_a_command")}</span>
-					<Kbds keys={&keymap::shown_caps(&keymap::Action::Palette)}/>
+					<Kbds props={Kbds::default()}/>
 				</button>
 				<div class="tb-tools" role="group" aria-label={stencil_i18n::tr!("core.tabbar.blocks")}>
-					<button class="icon-btn tn-files-t" title={super::files::toggle_title(files)} aria-label={stencil_i18n::tr!("core.tabbar.files")}
+					<button class="icon-btn tn-files-t" aria-label={stencil_i18n::tr!("core.tabbar.files")}
 						aria-pressed={if files { "true" } else { "false" }}
 						on:click={|doc, _| super::defer(doc, |app| Command::Files.run(app))}><i:files/></button>
 					<button class="icon-btn tn-insp-t" title={stencil_i18n::tr!("core.inspector_dock.hide")}
 						aria-label={stencil_i18n::tr!("core.inspector_dock.hide")} aria-pressed="true"
 						on:click={|doc, _| super::defer(doc, |app| Command::AgentInspector.run(app))}><i:dock-right/></button>
-					<button class="icon-btn" title={Command::SplitRight.title()} aria-label={stencil_i18n::tr!("core.tabbar.split_right")}
+					<button class="icon-btn tb-right" aria-label={stencil_i18n::tr!("core.tabbar.split_right")}
 						on:click={|doc, _| super::defer(doc, |app| Command::SplitRight.run(app))}><i:split/></button>
-					<button class="icon-btn" title={Command::SplitDown.title()} aria-label={stencil_i18n::tr!("core.tabbar.split_down")}
+					<button class="icon-btn tb-down" aria-label={stencil_i18n::tr!("core.tabbar.split_down")}
 						on:click={|doc, _| super::defer(doc, |app| Command::SplitDown.run(app))}><i:split-down/></button>
-					<button class="icon-btn tb-find" title={Command::Find.title()} aria-label={stencil_i18n::tr!("core.tabbar.find")}
+					<button class="icon-btn tb-find" aria-label={stencil_i18n::tr!("core.tabbar.find")}
 						aria-pressed="false"
 						on:click={|doc, _| super::defer(doc, |app| Command::Find.run(app))}><i:search/></button>
 					<button class="icon-btn tb-cmdk"
-						title={stencil_i18n::tr!("core.tabbar.run_a_command_value1", value1 = stencil_i18n::Arg::display(&(keymap::shown_label(&keymap::Action::Palette))))}
 						aria-label={stencil_i18n::tr!("core.tabbar.run_a_command")}
 						on:click={|doc, _| super::defer(doc, |app| palette::open(app))}><i:slash/></button>
-					<button class="icon-btn tb-prefs" title={Command::Preferences.title()}
+					<button class="icon-btn tb-prefs"
 						aria-label={stencil_i18n::tr!("core.tabbar.settings")} aria-pressed="false"
 						on:click={|doc, _| super::defer(doc, toggle_prefs)}><i:gear/></button>
 				</div>
@@ -999,6 +1012,7 @@ pub fn mount(app: &mut Tern) {
 		super::defer_tracked(doc, sync_find);
 	});
 	app.tabbar = Tabbar { bar, tabs, add, ..Tabbar::default() };
+	sync_shortcuts(app);
 	super::inbox::badge(app, inner, None);
 }
 
@@ -1139,11 +1153,66 @@ fn sync_prefs(app: &mut Tern) {
 	}
 }
 
+/// Patch the retained buttons only when their labels or bindings change.
+fn sync_shortcuts(app: &mut Tern) {
+	let map = keymap::current();
+	let terminal = terminal_keys(&app.session);
+	let files = super::files::is_open(app);
+	let locale = stencil_i18n::revision();
+	if app
+		.tabbar
+		.hints
+		.as_ref()
+		.is_some_and(|(old, grid, open, rev)| {
+			Rc::ptr_eq(old, &map) && (*grid, *open, *rev) == (terminal, files, locale)
+		}) {
+		return;
+	}
+	app.tabbar.hints = Some((map, terminal, files, locale));
+	super::addstrip::sync_titles(app, terminal);
+	let inner = strip(app);
+	let ui = &mut app.ui;
+	let tools = child(ui, inner, "tb-tools");
+	for (class, command) in [
+		("tb-right", Command::SplitRight),
+		("tb-down", Command::SplitDown),
+		("tb-find", Command::Find),
+		("tb-prefs", Command::Preferences),
+	] {
+		ui.set_attr(child(ui, tools, class), "title", command.pane_title(terminal));
+	}
+	let palette = pane_caps(&keymap::Action::Palette, terminal);
+	let title = stencil_i18n::tr!(
+		"core.tabbar.run_a_command_value1",
+		value1 = stencil_i18n::Arg::display(&keymap::label(&palette))
+	);
+	ui.set_attr(child(ui, tools, "tb-cmdk"), "title", title);
+	let title = if terminal {
+		format!("{}  {}", super::files::toggle_label(files), Command::Files.pane_shortcut(true))
+	} else {
+		super::files::toggle_title(files)
+	};
+	for parent in [inner, tools] {
+		ui.patch_attr(child(ui, parent, "tn-files-t"), "title", title.as_str());
+	}
+	ui.set_attr(child(ui, inner, "tb-set"), "title", Command::Preferences.pane_title(terminal));
+	for (class, keys) in [
+		("tb-add", Command::NewTab.pane_keys(terminal)),
+		("tb-files", Command::Files.pane_keys(terminal)),
+		("tb-set", Command::Preferences.pane_keys(terminal)),
+		("tb-cmd", palette),
+	] {
+		let slot = child(ui, child(ui, inner, class), "kbds");
+		ui.patch_component::<Kbds>(slot, Kbds::default().keys(&keys));
+	}
+}
+
 /// Syncs the tabs and the widget bar.
 pub fn sync(app: &mut Tern) {
 	let _span = tracing::trace_span!("tabbar_sync").entered();
 	sync_find(app);
 	sync_prefs(app);
+	sync_shortcuts(app);
 	// Picked tabs that no longer hold (closed, another tab or session
 	// active) are dropped for good.
 	retain_picked(&app.session, &mut app.tabbar.picked);
@@ -1274,8 +1343,9 @@ fn update_tabs(
 	// No key joined, left or moved. Keep the key table and any flight
 	// layer intact, even when the selection or its following neighbor changed.
 	let mut next = None;
+	let terminal = terminal_keys(&app.session);
 	for (i, &(_, node)) in live.iter().enumerate() {
-		patch_tab(&mut app.ui, node, rows, i);
+		patch_tab(&mut app.ui, node, rows, i, terminal);
 		if rows[i].on {
 			next = Some((&rows[i], node));
 		}
@@ -1333,19 +1403,20 @@ fn tint_of(ui: &Document, root: NodeId) -> Option<TabColor> {
 		.and_then(|s| TabColor::ALL.into_iter().find(|c| c.key() == s.as_ref()))
 }
 
-fn patch_tab(doc: &mut Document, node: NodeId, rows: &[TabRow], i: usize) {
+fn patch_tab(doc: &mut Document, node: NodeId, rows: &[TabRow], i: usize, terminal: bool) {
 	let row = &rows[i];
 	tabrow::patch(doc, node, tabrow::Row {
-		tab:     row.id,
-		title:   &row.title,
-		named:   row.named,
-		labels:  &row.labels,
-		color:   row.color,
-		limits:  &row.limits,
-		deck:    &row.deck,
-		on:      row.on,
-		picked:  row.picked,
-		nth:     Some(i),
+		tab: row.id,
+		title: &row.title,
+		named: row.named,
+		labels: &row.labels,
+		color: row.color,
+		limits: &row.limits,
+		deck: &row.deck,
+		on: row.on,
+		picked: row.picked,
+		nth: Some(i),
+		terminal,
 		content: tabrow::Content::Bar {
 			faces:    &row.faces,
 			sub:      &row.sub,
@@ -1358,16 +1429,17 @@ fn patch_tab(doc: &mut Document, node: NodeId, rows: &[TabRow], i: usize) {
 }
 
 fn patch_tabs(app: &mut Tern, rows: &[TabRow]) {
+	let terminal = terminal_keys(&app.session);
 	let host = app.tabbar.tabs;
 	app.ui.reconcile_children(
 		host,
 		rows.iter().enumerate().map(|(i, row)| (host, row.id, i)),
 		|doc, parent, &id, &i| {
 			let root = tabrow::mount(doc, parent, id, List::Bar);
-			patch_tab(doc, root, rows, i);
+			patch_tab(doc, root, rows, i, terminal);
 			root
 		},
-		|doc, node, _, &i| patch_tab(doc, node, rows, i),
+		|doc, node, _, &i| patch_tab(doc, node, rows, i, terminal),
 	);
 }
 
@@ -2414,6 +2486,47 @@ mod tests {
 
 	use super::*;
 	use crate::settings::Settings;
+
+	#[cfg(native)]
+	#[test]
+	fn web_toolbar_and_tab_hints_follow_focus_within_a_tab() {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let terminal = app.session.focus_id().unwrap();
+		app.session
+			.new_browser("", crate::session::file::Where::Beside);
+		keymap::with_web_defaults(|| {
+			app.render();
+			let tools = child(&app.ui, strip(&app), "tb-tools");
+			let title = |app: &Tern, class| {
+				let button = child(&app.ui, tools, class);
+				app.ui
+					.attr(button, "title")
+					.unwrap()
+					.text()
+					.unwrap()
+					.into_owned()
+			};
+			let tab = active_root(&app).unwrap();
+			let hint = |app: &Tern| {
+				app.ui
+					.text_content(child(&app.ui, child(&app.ui, tab, "mk"), "hint"))
+			};
+			assert!(title(&app, "tb-find").ends_with("Ctrl+F"));
+			assert_eq!(hint(&app), "Ctrl+1");
+			app.session.focus(terminal);
+			app.render();
+			assert!(title(&app, "tb-find").ends_with("Ctrl+Shift+F"));
+			assert!(title(&app, "tb-right").ends_with("Ctrl+Shift+Enter"));
+			assert!(title(&app, "tb-cmdk").ends_with("Ctrl+Shift+P"));
+			assert_eq!(
+				app.ui
+					.text_content(child(&app.ui, command_field(&app), "kbds")),
+				"Ctrl⇧P"
+			);
+			assert_eq!(hint(&app), "Ctrl+Shift+1");
+		});
+	}
 
 	/// Typing fades the float pill and moving the pointer brings it back,
 	/// but not a move to where the pointer already rests: Windows repeats

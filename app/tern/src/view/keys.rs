@@ -394,8 +394,13 @@ fn advance_in(
 	{
 		// Check every spelling before trying a physical default: a recorded
 		// £ or ! must win over Ctrl+Shift+Digit3 or Digit1.
-		if let Some(chord) = grid_override(grid, press) {
-			return first_of(keymap, [chord], here);
+		let mut overrides = grid_overrides(grid, press).peekable();
+		if overrides.peek().is_some() {
+			return first_of(
+				keymap,
+				overrides.take_while(|c| !keymap.unbinds(std::slice::from_ref(c))),
+				here,
+			);
 		}
 		let action = chords(press)
 			.chain(web_base(press))
@@ -462,7 +467,7 @@ fn option_types_by(
 /// character, unshifted character), then a symbol typed with ⇧ without the
 /// ⇧ that typed it, so tmux's `%` is ⇧5 on US keyboards and 5 itself on
 /// AZERTY.
-fn chords(press: &KeyPress) -> impl Iterator<Item = Shortcut> {
+pub(super) fn chords(press: &KeyPress) -> impl Iterator<Item = Shortcut> {
 	let typed = match press.key {
 		Key::Char(c) if press.mods.shift && !c.is_alphabetic() => Some(Shortcut {
 			key:  Key::Char(c),
@@ -487,10 +492,13 @@ fn web_base(press: &KeyPress) -> Option<Shortcut> {
 	})
 }
 
-pub(super) fn grid_override(grid: &keymap::WebGrid, press: &KeyPress) -> Option<Shortcut> {
+pub(super) fn grid_overrides<'a>(
+	grid: &'a keymap::WebGrid,
+	press: &'a KeyPress,
+) -> impl Iterator<Item = Shortcut> + 'a {
 	chords(press)
 		.chain(web_base(press))
-		.find(|c| grid.overridden(c))
+		.filter(|c| grid.overridden(c))
 }
 
 /// Whether `press` is a chord the keymap unbinds on purpose
@@ -1163,6 +1171,9 @@ pub(super) struct KeyContext {
 	media:          bool,
 	/// What the focused composer takes.
 	composer:       super::composer::Keys,
+	/// A tray card can hand the key back to a paste-reading program before
+	/// the next publication, when `composer` still has no focus.
+	tray_pastes:    bool,
 	/// Ctrl+C copies text selected in the focused pane's grid
 	/// ([`super::transcript::takes`]).
 	copies:         bool,
@@ -1227,7 +1238,12 @@ impl KeyContext {
 	/// What `press` does in `doc` ([`advance`]).
 	fn resolve(&self, doc: &Document, press: &KeyPress) -> Option<Resolved> {
 		let layout = doc.host_config().caps.keyboard_layout.map(Atom::text);
-		let here = |action: &Action| self.applies.contains(&address(action));
+		let here = |action: &Action| {
+			self.applies.contains(&address(action))
+				|| (self.tray_pastes
+					&& matches!(action, Action::Edit(EditCommand::Paste))
+					&& grid_focused(doc))
+		};
 		let option = |mods| option_types_by(self.option, layout.as_deref(), self.keyboard, mods);
 		advance_in(doc, &self.keymap, press, here, option, self.keyboard, self.media).0
 	}
@@ -1240,21 +1256,6 @@ impl KeyContext {
 		matches!(resolved, Some(Resolved::Run(action))
 			if self.keymap.native_action(action)
 				&& !chords(press).any(|chord| self.keymap.recorded(&chord, action)))
-	}
-
-	/// Plain Ctrl+V is literal at the shell, but a chat accepting paste
-	/// needs the browser's paste event, not the cached clipboard.
-	fn chat_paste(&self, press: &KeyPress) -> bool {
-		let m = press.mods;
-		m.primary
-			&& !(m.shift || m.secondary || m.alt)
-			&& matches!(press.latin_key(), Key::Char('v' | 'V'))
-			&& self.composer.accepts_paste()
-			&& self
-				.keymap
-				.web_grid
-				.as_ref()
-				.is_some_and(|grid| grid_override(grid, press).is_none())
 	}
 
 	/// Whether `press` is the transcript's copy ([`super::transcript::takes`]).
@@ -1348,6 +1349,13 @@ pub(super) fn publish(app: &mut Tern) {
 		keyboard: settings.keyboard(),
 		media: media_focused(app),
 		composer: super::composer::Keys::of(app),
+		tray_pastes: keymap.web_grid.is_some()
+			&& app.session.focus_id().is_some_and(|id| {
+				app.stage
+					.surfaces(id)
+					.is_some_and(|views| views.tray_focused(&app.ui))
+					&& app.session.pane(id).is_some_and(super::surface::attaches)
+			}),
 		copies: super::transcript::takes(app, &ctrl_c),
 		closes_popover: closes_popover(app, &escape),
 		leaves_agent: super::surface::leaves_agent(app, &escape),
@@ -1433,7 +1441,6 @@ pub(super) fn grid_keeps(doc: &Document, _: NodeId, press: &KeyPress) -> bool {
 	};
 	let plain_escape = press.key == Key::Escape && press.mods == Modifiers::default();
 	ctx.web
-		|| ctx.chat_paste(press)
 		|| ctx.copies(press)
 		|| ctx.composer.takes(press)
 		|| (plain_escape && (doc.layer_owns_back() || ctx.closes_popover || ctx.leaves_agent))
@@ -1450,8 +1457,11 @@ pub(crate) fn edits_grid(doc: &Document, press: &KeyPress) -> bool {
 	};
 	ctx.copies(press)
 		|| ctx.composer.takes(press)
-		|| ctx.chat_paste(press)
-		|| matches!(ctx.resolve(doc, press), Some(Resolved::Run(Action::Edit(_))))
+		|| match ctx.resolve(doc, press) {
+			Some(Resolved::Run(Action::Edit(_))) => true,
+			Some(Resolved::Run(Action::Run(Command::Paste))) => ctx.tray_pastes,
+			_ => false,
+		}
 }
 
 /// Whether `press` is one of `action`'s keys wherever focus is, for views
@@ -1758,8 +1768,7 @@ fn browser_paste(doc: &Document, press: &KeyPress) -> bool {
 		Some(Resolved::Run(action) | Resolved::Sequence(Some(action))) => {
 			matches!(action, Action::Run(Command::Paste) | Action::Edit(EditCommand::Paste))
 		},
-		Some(Resolved::Sequence(None)) => false,
-		None => ctx.chat_paste(press),
+		Some(Resolved::Sequence(None)) | None => false,
 	}
 }
 

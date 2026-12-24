@@ -440,6 +440,9 @@ pub struct Palette {
 	plugin_rows:       Vec<crate::plugins::Command>,
 	/// The versions ([`versions`]) `plugin_rows` were checked at.
 	plugins_at:        Option<(u64, u64, u64)>,
+	/// Window shortcuts belong to the pane that opened the palette, not
+	/// its query field.
+	terminal:          bool,
 	/// Where focus was as the palette opened: the scope of [`Self::scoped`].
 	focus_scope:       Option<NodeId>,
 	/// The plugin block that held focus before the palette took it.
@@ -1186,22 +1189,28 @@ fn set_hint(app: &mut Tern, scope: Scope) {
 		symbols_status(app);
 		return;
 	}
+	let terminal = app.palette.terminal;
 	let (keys, words) = match scope {
-		Scope::Sessions => (Command::SwitchSession.keys(), Cow::Borrowed("switch sessions anywhere")),
-		Scope::Panes => {
-			(Command::FindPane.keys(), stencil_i18n::tr!("core.palette.find_panes_anywhere"))
+		Scope::Sessions => {
+			(Command::SwitchSession.pane_keys(terminal), Cow::Borrowed("switch sessions anywhere"))
 		},
-		Scope::Running => {
-			(Command::ShowRunning.keys(), stencil_i18n::tr!("core.palette.running_panes_anywhere"))
-		},
+		Scope::Panes => (
+			Command::FindPane.pane_keys(terminal),
+			stencil_i18n::tr!("core.palette.find_panes_anywhere"),
+		),
+		Scope::Running => (
+			Command::ShowRunning.pane_keys(terminal),
+			stencil_i18n::tr!("core.palette.running_panes_anywhere"),
+		),
 		_ => (Vec::new(), Cow::Borrowed("")),
 	};
 	let text = if keys.is_empty() { "" } else { words.as_ref() };
 	// The Panes and Running scopes flip between each other with the
 	// Running only switch.
 	let running = match scope {
-		Scope::Panes => Some(false),
-		Scope::Running => Some(true),
+		Scope::Panes | Scope::Running => {
+			Some((scope == Scope::Running, Command::ShowRunning.pane_title(terminal)))
+		},
 		_ => None,
 	};
 	footer(&mut app.ui, app.palette.controller().foot, &keys, text, running);
@@ -1215,9 +1224,8 @@ fn footer(
 	foot: NodeId,
 	keys: &[Cow<'static, str>],
 	text: &str,
-	running: Option<bool>,
+	running: Option<(bool, String)>,
 ) {
-	let on = running == Some(true);
 	ui!(patch ui, foot =>
 		<div class="ck-foot">
 			<span><Kbd key="↑"/><Kbd key="↓"/><span>{stencil_i18n::tr!("core.palette.nav_hint")}</span></span>
@@ -1228,10 +1236,10 @@ fn footer(
 				}
 				<span>{text}</span>
 			</span>
-			if running.is_some() {
+			if let Some((on, title)) = running {
 				<button class="tn-pl-run" class:on={on} role="switch"
 					aria-checked={if on { "true" } else { "false" }}
-					title={Command::ShowRunning.title()}
+					title={title}
 					on:click={PaletteAct::Scope(if on { Scope::Panes } else { Scope::Running })}>
 					if on { <i:check/> }
 					<span>{stencil_i18n::tr!("core.palette.running_only")}</span>
@@ -1256,6 +1264,7 @@ pub fn open(app: &mut Tern) {
 		// palette taking focus must not change them.
 		let focus = app.ui.focused();
 		app.palette.focus_scope = focus;
+		app.palette.terminal = super::tabbar::terminal_keys(&app.session);
 		app.palette.focus_block = crate::plugins::focused_block(app).map(str::to_owned);
 		app.palette.scoped = focus
 			.map(|f| tern_plugins::replica::ScopedAction::in_scope(&app.ui, f))
@@ -1618,7 +1627,7 @@ fn host_items(app: &Tern) -> Vec<Item> {
 			icon:   Icon::Plus.any(),
 			label:  Command::AddRemoteHost.label().into_owned(),
 			sub:    stencil_i18n::tr!("core.palette.an_address_or_a_tailnet_peer").into_owned(),
-			keys:   Command::AddRemoteHost.keys(),
+			keys:   Command::AddRemoteHost.pane_keys(app.palette.terminal),
 			danger: false,
 		});
 		if Command::ConnectMobile.available(app) {
@@ -1628,7 +1637,7 @@ fn host_items(app: &Tern) -> Vec<Item> {
 				icon:   Command::ConnectMobile.icon().any(),
 				label:  Command::ConnectMobile.label().into_owned(),
 				sub:    stencil_i18n::tr!("core.palette.scan_a_code_with_your_phone").into_owned(),
-				keys:   Command::ConnectMobile.keys(),
+				keys:   Command::ConnectMobile.pane_keys(app.palette.terminal),
 				danger: false,
 			});
 		}
@@ -1756,7 +1765,7 @@ fn pane_items(
 				sub,
 				keys: match nth {
 					Some(nth) if id == tab.focus => {
-						super::keymap::shown_caps(&super::keymap::Action::Tab(nth))
+						super::tabbar::pane_caps(&super::keymap::Action::Tab(nth), app.palette.terminal)
 					},
 					_ => Vec::new(),
 				},
@@ -2065,7 +2074,7 @@ fn command_items(app: &Tern, query: &str) -> Vec<Item> {
 			}
 			.into_owned(),
 			sub,
-			keys: command.keys(),
+			keys: command.pane_keys(app.palette.terminal),
 			danger: command.danger(),
 		});
 	}
@@ -2133,7 +2142,7 @@ fn agent_items(app: &Tern) -> Vec<Item> {
 			label:  stencil_i18n::tr!("core.palette.new_name_block", name = name),
 			sub:    version,
 			keys:   if command == default {
-				Command::NewAgentBlock.keys()
+				Command::NewAgentBlock.pane_keys(app.palette.terminal)
 			} else {
 				Vec::new()
 			},
@@ -3600,6 +3609,33 @@ fn palette_key(doc: &mut Document, ev: &mut Event, handle: PaletteHandle) -> boo
 mod tests {
 	use super::{Action, Command, Scope, Tern};
 	use crate::{session::Session, settings::Settings};
+
+	#[cfg(native)]
+	#[test]
+	fn web_palette_hints_follow_the_pane_that_opened_it() {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		crate::view::keymap::with_web_defaults(|| {
+			let split = |app: &mut Tern| {
+				app.render();
+				super::open_commands(app);
+				super::set_query(app, &Command::SplitRight.label());
+				app.ui.update(app.ui.now + 16.0);
+				let cap = app.ui.query_all(".tn-pl-item .kbd").unwrap()[0];
+				app.ui.text_content(cap)
+			};
+			assert_eq!(split(&mut app), "Ctrl⇧↵");
+			super::set_query(&mut app, "");
+			super::set_scope(&mut app, Scope::Panes);
+			app.ui.update(1016.0);
+			let cap = app.ui.query_all(".tn-pl-item .kbd").unwrap()[0];
+			assert_eq!(app.ui.text_content(cap), "Ctrl⇧1");
+			super::close(&mut app);
+			app.session
+				.new_browser("", crate::session::file::Where::Beside);
+			assert_eq!(split(&mut app), "CtrlD");
+		});
+	}
 
 	#[cfg(desktop)]
 	#[test]
