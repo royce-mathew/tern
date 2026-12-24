@@ -19,8 +19,9 @@ pub fn takes(app: &Tern, press: &KeyPress) -> bool {
 	if !m.primary || m.secondary || m.alt || m.shift {
 		return false;
 	}
+	let keyboard = app.session.settings.keyboard();
 	matches!(press.latin_key(), Key::Char('c' | 'C'))
-		&& app.session.settings.keyboard().is_pc()
+		&& (keyboard.is_pc() || keyboard.web_ctrl_letter(press))
 		&& super::composer::focused_grid(app).is_some_and(|id| selects(app, id))
 }
 

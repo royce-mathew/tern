@@ -15,7 +15,7 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
-- In a focused terminal in a Windows or Linux browser, Ctrl+C and other plain Ctrl chords reach the program. Tern shortcuts there use Ctrl+Shift
+- In Windows and Linux browsers, plain Ctrl letters reach the focused terminal program instead of running Tern’s default shortcuts. Ctrl+C still copies selected text
 
 ## 1.0.3
 

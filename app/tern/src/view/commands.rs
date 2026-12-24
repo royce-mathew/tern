@@ -1616,6 +1616,33 @@ impl Command {
 		})
 	}
 
+	/// A terminal control must not suggest a window shortcut that sends
+	/// a control byte instead. Copy still works on a selection.
+	pub(super) fn grid_takes_shortcut(self) -> bool {
+		if self == Self::Copy || keymap::keyboard() != stencil_termview::Keyboard::Web {
+			return false;
+		}
+		let map = keymap::current();
+		let action = keymap::Action::Run(self);
+		let mut keys = map.keys(&action);
+		match keys.next() {
+			Some([chord]) => map.sends_ctrl(&super::keys::binding_press(chord)),
+			Some(_) => false,
+			None => self
+				.native()
+				.is_some_and(|chord| map.sends_ctrl(&super::keys::binding_press(&chord))),
+		}
+	}
+
+	/// A block's tooltip, without a shortcut taken by its program.
+	pub(super) fn pane_title(self, terminal: bool) -> String {
+		if terminal && self.grid_takes_shortcut() {
+			self.label().into_owned()
+		} else {
+			self.title()
+		}
+	}
+
 	/// Tooltip: the label and its shortcut (`Split right  ⌘D`).
 	pub fn title(self) -> String {
 		let keys = self.shortcut();

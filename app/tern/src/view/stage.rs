@@ -465,30 +465,32 @@ impl Path {
 #[derive(Default)]
 struct Head<'a> {
 	/// Program title or label.
-	title:  String,
+	title:    String,
 	/// Working directory as its place names it ([`Place::label`]), a
 	/// browser block's site.
-	cwd:    &'a str,
+	cwd:      &'a str,
 	/// The directory's whole path ([`Place::path`]): the tooltip.
-	path:   &'a str,
+	path:     &'a str,
 	/// Grid size.
-	size:   (u16, u16),
+	size:     (u16, u16),
 	/// It is [busy](crate::session::Pane::busy).
-	busy:   bool,
+	busy:     bool,
 	/// The last command's failing status.
-	failed: Option<i32>,
+	failed:   Option<i32>,
 	/// The pane is zoomed.
-	zoomed: bool,
+	zoomed:   bool,
 	/// It floats (a PiP): whether it is expanded.
-	float:  Option<bool>,
+	float:    Option<bool>,
 	/// Its tab has no other pane: the header shows no title.
-	lone:   bool,
+	lone:     bool,
+	/// Its program receives terminal input.
+	terminal: bool,
 	/// It is an agent block.
-	agent:  bool,
+	agent:    bool,
 	/// Its directory's git summary (none outside a checkout).
-	git:    Option<Summary>,
+	git:      Option<Summary>,
 	/// A file block's state.
-	file:   Option<FileHead>,
+	file:     Option<FileHead>,
 }
 
 /// What a file block's header shows beyond a shell's.
@@ -4186,6 +4188,7 @@ fn sync_head(
 		zoomed,
 		float,
 		lone,
+		terminal: pane.body.is_program(),
 		agent: pane.is_agent(),
 		git: git.filter(|_| pane.body.is_program()),
 		file,
@@ -4227,7 +4230,15 @@ fn sync_head(
 			head.busy,
 			head.failed,
 		),
-		(head.zoomed, head.float, head.lone, head.agent, head.git.clone(), head.file.clone()),
+		(
+			head.zoomed,
+			head.float,
+			head.lone,
+			head.terminal,
+			head.agent,
+			head.git.clone(),
+			head.file.clone(),
+		),
 		locale,
 		bindings,
 	);
@@ -4328,8 +4339,8 @@ fn patch_header(ui: &mut Document, bar: NodeId, id: u64, head: &Head<'_>) -> Nod
 			<span ref={&mut git} class="tn-git" class:sep={!said}/>
 			<span class="tn-sp"/>
 			<span class="tn-size">{size}</span>
-			<button class="icon-btn tn-hb tn-split" memo={(locale, bindings.clone())}
-				title={Command::SplitRight.title()} aria-label={tr!("stage.stage.split_right")}
+			<button class="icon-btn tn-hb tn-split" memo={(locale, bindings.clone(), head.terminal)}
+				title={Command::SplitRight.pane_title(head.terminal)} aria-label={tr!("stage.stage.split_right")}
 				on:pointerdown={|_, ev| ev.stop()}
 				on:click={HeaderAction::Run(Command::SplitRight)}><i:split/></button>
 			<button class="icon-btn tn-hb tn-split" memo={(locale, bindings.clone())}
@@ -4359,8 +4370,8 @@ fn patch_header(ui: &mut Document, bar: NodeId, id: u64, head: &Head<'_>) -> Nod
 				on:click={HeaderAction::Run(Command::Zoom)}>
 				<i:{if restore { Icon::Shrink } else { Icon::Expand }}/>
 			</button>
-			<button class="icon-btn tn-hb tn-close" memo={(locale, bindings)}
-				title={Command::ClosePane.title()} aria-label={tr!("stage.stage.close_block")}
+			<button class="icon-btn tn-hb tn-close" memo={(locale, bindings, head.terminal)}
+				title={Command::ClosePane.pane_title(head.terminal)} aria-label={tr!("stage.stage.close_block")}
 				on:pointerdown={|_, ev| ev.stop()}
 				on:click={HeaderAction::Close}><i:x/></button>
 		</header>

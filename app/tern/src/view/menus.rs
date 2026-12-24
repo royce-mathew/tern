@@ -429,6 +429,15 @@ pub(super) fn item(command: Command) -> MenuItem {
 		.on_click(move |doc: &mut Document| super::defer(doc, move |app| command.run(app)))
 }
 
+/// A terminal menu must not advertise a shortcut sent to the program.
+fn terminal_item(command: Command) -> MenuItem {
+	if command.grid_takes_shortcut() {
+		item(command).sub(String::new())
+	} else {
+		item(command)
+	}
+}
+
 /// `command`'s chord for a menu row's trailing slot: the palette's keycaps
 /// at menu scale (`.mi > .sub .kbd`, the kit's base.css); nothing when no
 /// key runs it.
@@ -784,9 +793,13 @@ fn open_pane_menu(
 		}
 	}
 	if shell {
-		items.push(item(Command::Paste));
+		items.push(if chat {
+			item(Command::Paste)
+		} else {
+			terminal_item(Command::Paste)
+		});
 		if !chat {
-			items.push(item(Command::SelectAll));
+			items.push(terminal_item(Command::SelectAll));
 		}
 		// An omp chat: a link back to it (the press focused the pane).
 		#[cfg(desktop)]
@@ -805,7 +818,7 @@ fn open_pane_menu(
 	let mut tools = Vec::new();
 	if shell {
 		if !chat {
-			tools.extend([Command::Find, Command::OpenScrollback, Command::Clear].map(item));
+			tools.extend([Command::Find, Command::OpenScrollback, Command::Clear].map(terminal_item));
 		}
 		if super::record::offered(app, id) {
 			let (label, icon) = if super::record::recording(&app.session, id).is_some() {
@@ -842,7 +855,12 @@ fn open_pane_menu(
 		items.extend(tools);
 		items.push(MenuItem::separator());
 	}
-	items.push(close_item());
+	let close = close_item();
+	items.push(if shell && Command::ClosePane.grid_takes_shortcut() {
+		close.sub(String::new())
+	} else {
+		close
+	});
 	let menu = open(app, x, y, invoker, items);
 	at_pointer(app, menu, invoker);
 	if let Some(root) = copy_target {
@@ -858,7 +876,8 @@ fn open_pane_menu(
 pub(super) fn layout_items(app: &Tern) -> Vec<MenuItem> {
 	let tab = app.session.tab();
 	let multi = tab.is_some_and(|t| t.root.leaves().len() > 1);
-	let mut items = vec![split_row()];
+	let terminal = app.session.focused().is_some_and(|p| p.body.is_program());
+	let mut items = vec![split_row(terminal)];
 	if multi {
 		items.push(item(Command::Pip));
 		let zoom = if tab.is_some_and(|t| t.zoomed) {
@@ -911,10 +930,10 @@ pub(super) fn move_submenu(moves: Vec<MenuItem>) -> MenuItem {
 }
 
 /// A block's Split row: Split right and Split down on one line.
-fn split_row() -> MenuItem {
+fn split_row(terminal: bool) -> MenuItem {
 	icon_row(stencil_i18n::tr!("core.menus.split"), Icon::Columns, vec![
-		RowButton::command(Command::SplitRight),
-		RowButton::command(Command::SplitDown),
+		RowButton::command(Command::SplitRight, terminal),
+		RowButton::command(Command::SplitDown, terminal),
 	])
 }
 
@@ -974,10 +993,10 @@ pub(super) struct RowButton {
 
 impl RowButton {
 	/// A button running `command`, with its icon and [`Command::title`].
-	pub fn command(command: Command) -> Self {
+	fn command(command: Command, terminal: bool) -> Self {
 		Self {
 			icon:  command.icon(),
-			title: command.title(),
+			title: command.pane_title(terminal),
 			on:    false,
 			run:   Rc::new(move |app| command.run(app)),
 		}

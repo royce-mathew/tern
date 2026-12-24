@@ -859,13 +859,13 @@ fn web_control_chords_reach_the_program() {
 	doc.focus(input);
 	let ctrl = Held { ctrl: true, ..Held::default() };
 	let mods = ctrl.modifiers(stencil_kit::shortcut_keymap());
-	for c in ['c', 'a', 'd', 'l'] {
+	for c in 'a'..='z' {
 		let key = Key::Char(c);
 		let (code, unshifted) = key.us_physical();
 		let physical = Physical { code, unshifted };
 		assert!(doc.handle_input(InputEvent::KeyDown { key, mods, repeat: false, physical }));
 	}
-	assert_eq!(sent.lock().as_slice(), b"\x03\x01\x04\x0c");
+	assert_eq!(sent.lock().as_slice(), (1..=26).collect::<Vec<u8>>());
 }
 
 #[test]

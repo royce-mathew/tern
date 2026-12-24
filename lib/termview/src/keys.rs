@@ -52,8 +52,8 @@ pub enum Keyboard {
 	/// Linux and Android: `primary` is Ctrl, `secondary` the Super (Meta) key;
 	/// `AltGr` is a level of its own (no modifier the grid sees).
 	Linux,
-	/// The web client. The grid reads physical Ctrl from the browser's
-	/// keyboard convention. Alt is always Alt.
+	/// The web client. Plain Ctrl letters in a PC browser go to the
+	/// program. Other shortcuts keep the web convention. Alt is always Alt.
 	Web,
 	/// macOS read as on PCs, for Ctrl and ⌘ swapped system-wide (Karabiner,
 	/// Modifier Keys): `primary` is the Ctrl key, `secondary` ⌘; Option types or
@@ -106,14 +106,15 @@ impl Keyboard {
 		}
 	}
 
-	/// Recover the physical modifiers the browser reported without changing
-	/// the shortcut convention of the rest of the window.
-	fn terminal_keymap(self) -> Keymap {
-		if self == Self::Web {
-			stencil_kit::shortcut_keymap()
-		} else {
-			self.keymap()
-		}
+	/// A plain Ctrl letter in a PC browser. Leave Ctrl+Alt (including
+	/// AltGr), shifted shortcuts and the rest of the window alone.
+	pub fn web_ctrl_letter(self, press: &KeyPress) -> bool {
+		let m = press.mods;
+		self == Self::Web
+			&& m.primary
+			&& !(m.alt || m.secondary || m.shift)
+			&& matches!(press.latin_key(), Key::Char(c) if c.is_ascii_alphabetic())
+			&& stencil_kit::shortcut_keymap() == Keymap::Pc
 	}
 }
 
@@ -188,12 +189,15 @@ pub fn press(
 	let key = &pressed.key;
 	let latin = pressed.latin_key();
 	let alt = option.is_alt(keyboard, pressed.mods);
-	let keymap = keyboard.terminal_keymap();
-	let mods = pressed.mods.physical(keymap);
+	let mods = pressed.mods.physical(if keyboard.web_ctrl_letter(pressed) {
+		Keymap::Pc
+	} else {
+		keyboard.keymap()
+	});
 	let m = encoded(mods);
 	if mods.meta {
 		let plain = !mods.ctrl && !mods.alt && !mods.shift;
-		if keymap == Keymap::Apple {
+		if !keyboard.is_pc() {
 			match latin {
 				Key::Char('c') if plain => return Press::Copy,
 				_ if is_system_chord(latin, mods) => return Press::App,
@@ -355,8 +359,8 @@ fn key_event(key: TermKey, mods: Mods, base: Option<char>) -> KeyEvent<'static> 
 /// The terminal modifiers of a UI event, its `mods` as `keyboard` reports
 /// them: the Shift, Control and Alt keys held (⌘ and the Windows/Super key
 /// are never encoded).
-pub fn term_mods(keyboard: Keyboard, mods: Modifiers) -> Mods {
-	encoded(mods.physical(keyboard.terminal_keymap()))
+pub const fn term_mods(keyboard: Keyboard, mods: Modifiers) -> Mods {
+	encoded(mods.physical(keyboard.keymap()))
 }
 
 /// The terminal modifiers of physical keys `held`.
@@ -698,6 +702,8 @@ mod tests {
 		// German AltGr+Q types `@`; the key reads as its own `q`.
 		assert_eq!(on(Keyboard::Windows, Key::Char('q')), Press::Text);
 		assert_eq!(on(Keyboard::Windows, Key::Char('@')), Press::Text);
+		// Browser AltGr stays with browser text input, not the Ctrl-letter path.
+		assert_eq!(on(Keyboard::Web, Key::Char('q')), Press::App);
 		assert_eq!(
 			on(Keyboard::Windows, Key::Left),
 			Press::Send(TermKey::Left, Mods::CTRL | Mods::ALT)

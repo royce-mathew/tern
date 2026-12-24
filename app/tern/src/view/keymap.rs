@@ -142,7 +142,7 @@ use stencil_i18n::tr;
 use stencil_kit::Kbds;
 use stencil_macros::keymap;
 use stencil_termview::Keyboard;
-use stencil_ui::{EditCommand, Key, Modifiers, Physical, Shortcut, ShortcutError};
+use stencil_ui::{EditCommand, Key, KeyPress, Modifiers, Physical, Shortcut, ShortcutError};
 
 pub use self::{
 	board::Chord as BoardChord, canvas::Chord as CanvasChord, disasm::Chord as DisasmChord,
@@ -999,28 +999,28 @@ enum Under {
 #[derive(Debug, Default)]
 pub struct Keymap {
 	/// The keyboard its keys are read on ([`Settings::keyboard`]).
-	keyboard:            Keyboard,
-	/// A PC browser's terminal defaults, with the same overrides as the window.
-	pub(super) web_grid: Option<Box<Self>>,
+	keyboard:      Keyboard,
+	/// Ctrl chords supplied by a preset, plugin or user, not Tern's defaults.
+	web_overrides: HashSet<Shortcut>,
 	/// Bound keys in display order: the user's first, then the preset's,
 	/// then the defaults'.
-	binds:               Layer,
+	binds:         Layer,
 	/// Index into `binds` by keys.
-	index:               HashMap<Vec<Shortcut>, usize>,
+	index:         HashMap<Vec<Shortcut>, usize>,
 	/// Every bound sequence's chords before its last: keys that wait for
 	/// the next.
-	prefixes:            HashSet<Vec<Shortcut>>,
+	prefixes:      HashSet<Vec<Shortcut>>,
 	/// The chords the user gave plugin commands of a built-in block.
-	recorded:            Vec<(Shortcut, Action)>,
+	recorded:      Vec<(Shortcut, Action)>,
 	/// The plugin commands of a built-in block ([`native_scope`]), by name.
-	native:              HashSet<String>,
+	native:        HashSet<String>,
 }
 
 impl Keymap {
 	/// The preset and `plugin` shortcuts, without user overrides:
 	/// what the Keyboard page resets to.
 	pub fn defaults(settings: &Settings, plugin: &PluginKeys) -> Self {
-		Self::layered(settings.keyboard(), settings, plugin, &BTreeMap::new(), false).0
+		Self::layered(settings.keyboard(), settings, plugin, &BTreeMap::new()).0
 	}
 
 	/// The defaults with `settings`' preset, the plugins' binds `plugin`
@@ -1034,12 +1034,14 @@ impl Keymap {
 
 	/// [`Keymap::new`] for the modifiers `keyboard` reports.
 	fn on(keyboard: Keyboard, settings: &Settings, plugin: &PluginKeys) -> (Self, Vec<String>) {
-		let (mut map, errors) = Self::layered(keyboard, settings, plugin, &settings.keybinds, false);
-		if keyboard == Keyboard::Web && stencil_kit::shortcut_keymap() == stencil_ui::Keymap::Pc {
-			let (grid, _) = Self::layered(keyboard, settings, plugin, &settings.keybinds, true);
-			map.web_grid = Some(Box::new(grid));
-		}
-		(map, errors)
+		Self::layered(keyboard, settings, plugin, &settings.keybinds)
+	}
+
+	/// Only the window defaults yield to the program. A binding on the
+	/// physical key or a sequence prefix counts as an override too.
+	pub(super) fn sends_ctrl(&self, press: &KeyPress) -> bool {
+		self.keyboard.web_ctrl_letter(press)
+			&& !Shortcut::pressed(press).any(|c| self.web_overrides.contains(&c))
 	}
 
 	fn layered(
@@ -1047,10 +1049,9 @@ impl Keymap {
 		settings: &Settings,
 		plugin: &PluginKeys,
 		keybinds: &BTreeMap<String, Binding>,
-		web_grid: bool,
 	) -> (Self, Vec<String>) {
 		let mut errors = Vec::new();
-		let mut map = Self::preset(keyboard, settings, &mut errors, web_grid);
+		let mut map = Self::preset(keyboard, settings, &mut errors);
 		map.native = plugin
 			.scopes
 			.iter()
@@ -1137,23 +1138,13 @@ impl Keymap {
 
 	/// Built-in bindings and the preset on `keyboard`; a bad
 	/// prefix adds its message to `errors`.
-	fn preset(
-		keyboard: Keyboard,
-		settings: &Settings,
-		errors: &mut Vec<String>,
-		web_grid: bool,
-	) -> Self {
+	fn preset(keyboard: Keyboard, settings: &Settings, errors: &mut Vec<String>) -> Self {
 		let spelled = prefix_spelled(keyboard, settings, errors);
 		let prefix = keybind_chord(keyboard, spelled).expect("the prefix parses");
 		let parse = |keys: &str| vec![keys.parse::<Shortcut>().expect("default shortcuts parse")];
-		// Shift the app defaults off plain Ctrl only in a PC browser's grid.
-		// Keep the web spelling of presets, plugins and recorded shortcuts.
-		let layout = if web_grid { Keyboard::Linux } else { keyboard };
 		let defaults = DEFAULTS.iter().filter_map(|(keys, action)| {
-			Some((default_keys(layout, keys, &prefix, Scope::Tern)?, action.clone()))
+			Some((default_keys(keyboard, keys, &prefix, Scope::Tern)?, action.clone()))
 		});
-		// Only a composer that accepts paste takes Ctrl+V from the program.
-		let paste = web_grid.then(|| (parse("cmd+v"), Action::Edit(EditCommand::Paste)));
 		let editor = CodeChord::DEFAULTS
 			.iter()
 			.map(|&(k, c)| (parse(k), Action::Code(c)));
@@ -1188,7 +1179,6 @@ impl Keymap {
 		// behind F3 for the editor's Find Next on PCs).
 		let mut rows = layer(
 			defaults
-				.chain(paste)
 				.chain(notebook)
 				.chain(editor)
 				.chain(markdown)
@@ -1231,6 +1221,15 @@ impl Keymap {
 	fn over(&mut self, mut layer: Layer, under: Under) {
 		if layer.is_empty() {
 			return;
+		}
+		if self.keyboard == Keyboard::Web && !self.binds.is_empty() {
+			self
+				.web_overrides
+				.extend(layer.iter().filter_map(|(keys, _)| {
+					let chord = keys.first()?;
+					let m = chord.mods;
+					(m.primary && !(m.shift || m.alt || m.secondary)).then(|| chord.clone())
+				}));
 		}
 		if under == Under::Front {
 			layer.retain_mut(|(keys, actions)| {
@@ -2631,48 +2630,50 @@ mod tests {
 	}
 
 	#[test]
-	fn web_grid_leaves_paste_to_the_browser_and_switches_panes_on_shifted_brackets() {
-		use crate::{layout::Axis, session::Session};
+	fn web_terminal_keeps_explicit_bindings_and_leaves_other_views_alone() {
+		use crate::session::Session;
 
 		if !names_keys(Keyboard::Web) {
 			return;
 		}
-		let dir = tempfile::tempdir().unwrap();
-		let settings = Settings { shell: "/bin/sh".into(), ..Settings::default() };
-		let mut app = Tern::new(Session::new(settings, dir.path().into(), true));
+		let settings = user(&[
+			("cmd+b>cmd+v", one("paste")),
+			("cmd+d", one("split_right")),
+			("cmd+key_l", one("new_tab")),
+			("cmd+f", one("unbind")),
+		]);
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
 		app.ui.set_viewport(1280.0, 800.0, 1.0);
-		let left = app.session.focus_id().unwrap();
-		app.session.split(Axis::Row);
-		let right = app.session.focus_id().unwrap();
-		assert_ne!(left, right);
 		app.render();
-		app.session
-			.settings
-			.keybinds
-			.insert("cmd+b>cmd+v".into(), one("paste"));
-		let (map, _) = Keymap::on(Keyboard::Web, &app.session.settings, &PluginKeys::default());
+		let (map, errors) = Keymap::on(Keyboard::Web, &app.session.settings, &PluginKeys::default());
+		assert!(errors.is_empty(), "{errors:?}");
 		let previous = CURRENT.replace(Rc::new(map));
-		let down = |app: &mut Tern, key, code, primary| {
-			let pane = app.session.focus_id().unwrap();
-			let input = app.stage.grid(&app.ui, pane).unwrap().input();
-			app.ui.focus(input);
-			web_down(app, key, code, primary, true)
-		};
-		assert!(!down(&mut app, Key::Char('V'), Code::KeyV, true));
-		assert!(!down(&mut app, Key::Other(Code::Insert), Code::Insert, false));
-		assert_eq!(app.input.paste, None);
-		assert!(down(&mut app, Key::Char('{'), Code::BracketLeft, true));
-		assert_eq!(app.session.focus_id(), Some(left));
-		assert!(down(&mut app, Key::Char('}'), Code::BracketRight, true));
-		assert_eq!(app.session.focus_id(), Some(right));
+		let input = app
+			.stage
+			.grid(&app.ui, app.session.focus_id().unwrap())
+			.unwrap()
+			.input();
+		app.ui.focus(input);
+		let resolve = |s: &str| dispatch::resolve(&app, &dispatch::binding_press(&keys(s)[0]));
+		assert_eq!(resolve("cmd+d"), Some(dispatch::Resolved::Run(Action::Run(Command::SplitRight))));
+		assert_eq!(resolve("cmd+l"), Some(dispatch::Resolved::Run(Action::Run(Command::NewTab))));
+		assert_eq!(resolve("cmd+f"), None);
+		assert_eq!(resolve("cmd+t"), None);
+		assert_eq!(
+			resolve("cmd+shift+d"),
+			Some(dispatch::Resolved::Run(Action::Run(Command::SplitDown)))
+		);
+		assert_eq!(Command::SplitRight.pane_title(true), Command::SplitRight.title());
 		assert!(web_down(&mut app, Key::Char('b'), Code::KeyB, true, false));
 		assert!(dispatch::sequence_under_way(&app.ui));
 		assert!(!web_down(&mut app, Key::Char('v'), Code::KeyV, true, false));
 		assert!(!dispatch::sequence_under_way(&app.ui));
 		assert_eq!(app.input.paste, None);
 		crate::view::find::open(&mut app);
-		assert!(!web_down(&mut app, Key::Char('z'), Code::KeyZ, true, true));
-		assert!(!web_down(&mut app, Key::Other(Code::Insert), Code::Insert, true, false));
+		assert_eq!(
+			dispatch::resolve(&app, &dispatch::binding_press(&keys("cmd+t")[0])),
+			Some(dispatch::Resolved::Run(Action::Run(Command::NewTab)))
+		);
 		CURRENT.set(previous);
 	}
 
@@ -2749,6 +2750,22 @@ mod tests {
 			web_down(app, key, key.us_physical().0, true, false)
 		};
 		sent.lock().clear();
+		let screen = app
+			.session
+			.pane_mut(id)
+			.unwrap()
+			.term
+			.as_mut()
+			.unwrap()
+			.screen_mut();
+		screen.feed(b"\x1b[2J\x1b[Hselected");
+		screen.select((0, 0), (0, 7));
+		assert!(ctrl(&mut app, 'c'));
+		let mut requests = Vec::new();
+		app.ui.drain_host_requests(&mut requests);
+		assert!(requests.iter().any(
+			|r| matches!(r, stencil_ui::HostRequest::Clipboard { text, .. } if text == "selected")
+		));
 		for c in ['c', 'a', 'd', 'l', 'v'] {
 			assert!(ctrl(&mut app, c), "Ctrl+{c}");
 		}
@@ -2787,43 +2804,32 @@ mod tests {
 	}
 
 	#[test]
-	fn web_grid_respects_recorded_symbols_and_unbinds() {
+	fn web_terminal_hides_displaced_shortcuts_only_on_terminal_controls() {
 		if !names_keys(Keyboard::Web) {
 			return;
 		}
-		let mut settings = user(&[("cmd+shift+?", one("unbind"))]);
-		let mods = Modifiers { primary: true, shift: true, ..Default::default() };
-		let press = |key, code| KeyPress {
-			key: Key::Char(key),
-			mods,
-			physical: Physical { code, unshifted: None },
-		};
-		let digits = [press('!', Code::Digit1), press('"', Code::Digit2)];
-		for digit in &digits {
-			let recorded = Shortcut::recorded(digit).unwrap();
-			settings
-				.keybinds
-				.insert(keybind_name(Keyboard::Web, &[recorded]), one("new_tab"));
-		}
-		let mut app = Tern::new(crate::session::Session::new(settings, std::env::temp_dir(), true));
+		let mut app =
+			Tern::new(crate::session::Session::new(Settings::default(), std::env::temp_dir(), true));
 		app.ui.set_viewport(1280.0, 800.0, 1.0);
-		app.render();
-		let input = app
-			.stage
-			.grid(&app.ui, app.session.focus_id().unwrap())
-			.unwrap()
-			.input();
-		app.ui.focus(input);
-		let (map, errors) = Keymap::on(Keyboard::Web, &app.session.settings, &PluginKeys::default());
-		assert!(errors.is_empty(), "{errors:?}");
+		let (map, _) = Keymap::on(Keyboard::Web, &app.session.settings, &PluginKeys::default());
 		let previous = CURRENT.replace(Rc::new(map));
-		for digit in digits {
-			assert_eq!(
-				dispatch::resolve(&app, &digit),
-				Some(dispatch::Resolved::Run(Action::Run(Command::NewTab)))
-			);
+		app.render();
+		fn split_title(ui: &stencil_ui::Document, n: stencil_ui::NodeId) -> Option<String> {
+			if ui.has_class(n, "tn-split") {
+				return Some(ui.attr(n, "title")?.text()?.into_owned());
+			}
+			ui.children(n)
+				.iter()
+				.find_map(|&child| split_title(ui, child))
 		}
-		assert_eq!(dispatch::resolve(&app, &press('?', Code::Slash)), None);
+		assert_eq!(
+			split_title(&app.ui, app.ui.body()).as_deref(),
+			Some(Command::SplitRight.label().as_ref())
+		);
+		assert_eq!(Command::SplitRight.shortcut(), "Ctrl+D");
+		assert!(Command::Paste.grid_takes_shortcut());
+		assert!(Command::Find.grid_takes_shortcut());
+		assert!(!Command::SplitDown.grid_takes_shortcut());
 		CURRENT.set(previous);
 	}
 

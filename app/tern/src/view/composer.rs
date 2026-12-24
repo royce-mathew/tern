@@ -325,6 +325,11 @@ impl Keys {
 			|| (self.sleeps && is_return(press))
 	}
 
+	/// Whether a browser paste would go to the composer or its program.
+	pub(super) fn accepts_paste(&self) -> bool {
+		self.takes.contains(&EditCommand::Paste)
+	}
+
 	/// Whether typed text goes over its selection ([`insert`]).
 	pub(super) const fn inserts(&self) -> bool {
 		self.inserts
