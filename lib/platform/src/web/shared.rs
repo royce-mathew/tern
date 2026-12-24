@@ -21,7 +21,7 @@ use super::{
 	clipboard::Clipboard,
 	dialog::{self, Dialogs},
 	drag::{self, Drag},
-	events::Gesture,
+	events::{Gesture, TextKeys},
 	host::Host,
 	menu::{PendingPopup, Popup},
 	system::{self, System},
@@ -174,6 +174,8 @@ pub struct Shared {
 	mouse_at:                Cell<Option<(i32, i32)>>,
 	/// Caret rect of the focused text field; `Some` enables text input.
 	pub caret:               Cell<Option<DRect>>,
+	/// Presses left to the browser until their physical key is released.
+	pub(super) text_keys:    RefCell<TextKeys>,
 	/// The app reported a finger tap ([`Host::tapped`](crate::Host::tapped))
 	/// since the finger touched down: its lift may raise the software
 	/// keyboard.
@@ -304,6 +306,7 @@ impl Shared {
 			typing_hidden: Cell::new(false),
 			mouse_at: Cell::new(None),
 			caret: Cell::new(None),
+			text_keys: RefCell::default(),
 			touch_tapped: Cell::new(false),
 			marked: Cell::new(false),
 			clipboard: Clipboard::default(),
@@ -656,6 +659,10 @@ impl Shared {
 	pub fn dispatch(&self, event: Event) -> bool {
 		if !self.mounted.get() {
 			return false;
+		}
+		// Releases can be lost on blur, including when a popup has focus.
+		if matches!(event, Event::WindowFocus(false)) {
+			self.text_keys.take();
 		}
 		let taken = self.client.borrow_mut().take();
 		let Some(mut client) = taken else {

@@ -165,14 +165,19 @@ pub fn unshifted(event: &KeyboardEvent) -> Option<char> {
 	printable(&event.key())
 }
 
-/// Windows can report AltGr as Ctrl+Alt. Only the DOM still knows that
-/// this was text, before `key` recovers the physical shortcut letter.
+/// Windows can report `AltGr` as Ctrl+Alt; Linux can report it as a
+/// separate modifier. Don't let the modifier itself become an Alt tap
+/// when its printable keys go straight to the text-input element.
 pub(super) fn alt_graph_text(event: &KeyboardEvent) -> bool {
-	if !event.get_modifier_state("AltGraph") || event.meta_key() {
-		return false;
+	match event.key().as_str() {
+		"AltGraph" => true,
+		"Alt" => event.get_modifier_state("AltGraph") && event.code() == "AltRight",
+		key => {
+			event.get_modifier_state("AltGraph")
+				&& !event.meta_key()
+				&& (key == "Dead" || printable(key).is_some())
+		},
 	}
-	let key = event.key();
-	key == "Dead" || printable(&key).is_some()
 }
 
 /// The single printable character of a DOM `key` value.

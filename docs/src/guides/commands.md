@@ -168,6 +168,10 @@ An entry may also be a list of action names in priority order; a press runs
 the first that applies where focus is. The Keyboard page of Preferences lists
 plugin commands with their descriptions and, when set, the block they apply to.
 
+To remove one action without replacing the others, use
+`"cmd+shift+d": { "remove": ["split_down"] }`. In a PC browser this removes
+Split down from the window but keeps Split right in the terminal.
+
 ## Overrides
 
 `tern.override(command_id, fn)` runs `fn(cx)` before the built-in command

@@ -49,7 +49,7 @@ fn selects(app: &Tern, id: u64) -> bool {
 /// lets go of the selection; false when `press` is not that copy
 /// ([`takes`]).
 pub fn key(app: &mut Tern, press: &KeyPress) -> bool {
-	if !takes(app, press) {
+	if !takes(app, press) || super::keymap::current().grid_override(press) {
 		return false;
 	}
 	let Some(id) = super::composer::focused_grid(app) else {

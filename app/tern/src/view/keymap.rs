@@ -995,18 +995,21 @@ enum Under {
 	EditorKept,
 }
 
-/// PC browsers share the window's bindings, but a focused grid uses the
-/// desktop PC defaults instead of the window's. Only single-chord defaults
-/// differ: sequences, including modifier taps, stay in the window keymap.
-#[derive(Debug)]
-pub(super) struct WebGrid {
-	defaults:  Layer,
-	index:     HashMap<Shortcut, usize>,
-	overrides: HashSet<Shortcut>,
+/// A binding table for one focus context. Both tables are compiled by the
+/// same layer rules. A press never combines actions from different tables.
+#[derive(Debug, Default)]
+pub(super) struct Bindings {
+	binds:         Layer,
+	index:         HashMap<Vec<Shortcut>, usize>,
+	prefixes:      HashSet<Vec<Shortcut>>,
+	/// Modifiers that reveal tab numbers when held alone.
+	tab_modifiers: Vec<Modifiers>,
+	/// Rows before this offset came from a preset, plugin or user.
+	explicit:      usize,
 }
 
-impl WebGrid {
-	fn new(prefix: &Shortcut) -> Self {
+impl Bindings {
+	fn web_terminal(prefix: &Shortcut) -> Self {
 		let pc = DEFAULTS.iter().filter_map(|(row, action)| {
 			if matches!(
 				action,
@@ -1014,34 +1017,28 @@ impl WebGrid {
 			) {
 				return None;
 			}
-			let keys = default_keys(Keyboard::Linux, row, prefix, Scope::Tern)?;
-			(keys.len() == 1).then(|| (keys, action.clone()))
+			// Modifier taps and the conditional Undo toast belong to the
+			// window, including when focus returns to the terminal.
+			let keyboard = if row.contains('>') || matches!(action, Action::Run(Command::ReopenNote)) {
+				Keyboard::Web
+			} else {
+				Keyboard::Linux
+			};
+			Some((default_keys(keyboard, row, prefix, Scope::Tern)?, action.clone()))
 		});
-		// Ctrl+V applies only over a composer selection or in programs that
-		// read paste events. It is an essential edit, not a shell shortcut.
 		let paste = (vec!["cmd+v".parse().expect("Ctrl+V")], Action::Edit(EditCommand::Paste));
-		let defaults = layer(pc.chain([paste]));
-		let index = defaults
-			.iter()
-			.enumerate()
-			.map(|(i, (keys, _))| (keys[0].clone(), i))
-			.collect();
-		Self { defaults, index, overrides: HashSet::new() }
+		Self::new(layer(pc.chain([paste])))
 	}
 
-	pub(super) fn get(&self, chord: &Shortcut) -> &[Action] {
-		self.index.get(chord).map_or(&[], |&i| &self.defaults[i].1)
+	fn new(binds: Layer) -> Self {
+		let mut table = Self { binds, ..Self::default() };
+		table.reindex();
+		table
 	}
 
-	pub(super) fn overridden(&self, chord: &Shortcut) -> bool {
-		self.overrides.contains(chord)
-	}
-
-	fn active(&self, chord: &Shortcut) -> bool {
-		self.overrides.is_empty()
-			|| super::keys::grid_overrides(self, &super::keys::binding_press(chord))
-				.next()
-				.is_none()
+	pub(super) fn explicit(&self, chord: &Shortcut) -> bool {
+		let keys = std::slice::from_ref(chord);
+		self.index.get(keys).is_some_and(|&i| i < self.explicit) || self.starts(keys)
 	}
 }
 
@@ -1050,16 +1047,9 @@ impl WebGrid {
 pub struct Keymap {
 	/// The keyboard its keys are read on ([`Settings::keyboard`]).
 	keyboard:            Keyboard,
-	/// The alternate default chords on a PC browser's terminal controls.
-	pub(super) web_grid: Option<Box<WebGrid>>,
-	/// Bound keys in display order: the user's first, then the preset's,
-	/// then the defaults'.
-	binds:               Layer,
-	/// Index into `binds` by keys.
-	index:               HashMap<Vec<Shortcut>, usize>,
-	/// Every bound sequence's chords before its last: keys that wait for
-	/// the next.
-	prefixes:            HashSet<Vec<Shortcut>>,
+	window:              Bindings,
+	/// Only PC browsers have different defaults in terminal inputs.
+	pub(super) web_grid: Option<Box<Bindings>>,
 	/// The chords the user gave plugin commands of a built-in block.
 	recorded:            Vec<(Shortcut, Action)>,
 	/// The plugin commands of a built-in block ([`native_scope`]), by name.
@@ -1083,31 +1073,36 @@ impl Keymap {
 	}
 
 	/// [`Keymap::new`] for the modifiers `keyboard` reports.
-	fn on(keyboard: Keyboard, settings: &Settings, plugin: &PluginKeys) -> (Self, Vec<String>) {
+	pub(super) fn on(
+		keyboard: Keyboard,
+		settings: &Settings,
+		plugin: &PluginKeys,
+	) -> (Self, Vec<String>) {
 		Self::layered(keyboard, settings, plugin, &settings.keybinds)
 	}
 
-	/// The grid's first shortcut, keeping preset, plugin and user keys
-	/// ahead of defaults in the same order as dispatch.
-	pub(super) fn grid_caps(&self, action: &Action) -> Option<Vec<Cow<'static, str>>> {
-		let grid = self.web_grid.as_ref()?;
-		let bound = self.keys(action).find(|keys| grid.overridden(&keys[0]));
-		let keys = bound.or_else(|| {
-			grid.defaults.iter().find_map(|(keys, actions)| {
-				(actions.contains(action) && grid.active(&keys[0])).then_some(keys.as_slice())
-			})
-		});
-		Some(keys.map_or_default(caps))
+	pub(super) fn pane(&self, terminal: bool) -> &Bindings {
+		if terminal && let Some(grid) = &self.web_grid {
+			return grid;
+		}
+		&self.window
 	}
 
-	/// Include both sets of defaults before dispatch: a tray can hand
-	/// focus to its grid during the very key event being resolved.
+	pub(super) fn grid_caps(&self, action: &Action) -> Option<Vec<Cow<'static, str>>> {
+		Some(
+			self
+				.web_grid
+				.as_ref()?
+				.keys(action)
+				.next()
+				.map_or_default(caps),
+		)
+	}
+
+	/// Include both sets before dispatch: a tray can hand focus to its
+	/// grid during the very key event being resolved.
 	pub(super) fn actions(&self) -> impl Iterator<Item = &Action> {
-		self
-			.binds
-			.iter()
-			.chain(self.web_grid.iter().flat_map(|grid| &grid.defaults))
-			.flat_map(|(_, actions)| actions)
+		self.settings_bindings().flat_map(|(_, actions)| actions)
 	}
 
 	fn layered(
@@ -1131,7 +1126,7 @@ impl Keymap {
 			}
 		}
 		if !keybinds.is_empty() {
-			let user = user_layer(&map, plugin, keybinds, &mut errors);
+			let user = user_layer(&mut map, plugin, keybinds, &mut errors);
 			map.recorded = user
 				.iter()
 				.filter_map(|(keys, actions)| {
@@ -1152,14 +1147,6 @@ impl Keymap {
 		// A plugin sequence can introduce a prefix just like a user's can.
 		if !plugin.binds.is_empty() || !keybinds.is_empty() {
 			map.send_prefixes();
-		}
-		// Higher layers may have replaced a physical preset chord by its
-		// logical spelling (or removed the last sequence with this prefix).
-		if let Some(grid) = &mut map.web_grid {
-			grid.overrides.retain(|chord| {
-				let keys = std::slice::from_ref(chord);
-				map.index.contains_key(keys) || map.prefixes.contains(keys)
-			});
 		}
 		(map, errors)
 	}
@@ -1185,7 +1172,15 @@ impl Keymap {
 	/// twice it reaches the terminal's program as its control byte (⌃A
 	/// twice sends ⌃A), unless that pair is bound or unbound itself.
 	fn send_prefixes(&mut self) {
-		let keyboard = self.keyboard;
+		self.window.send_prefixes(self.keyboard);
+		if let Some(grid) = &mut self.web_grid {
+			grid.send_prefixes(self.keyboard);
+		}
+	}
+}
+
+impl Bindings {
+	fn send_prefixes(&mut self, keyboard: Keyboard) {
 		let mut prefixes: Vec<&Vec<Shortcut>> = self
 			.prefixes
 			.iter()
@@ -1209,7 +1204,9 @@ impl Keymap {
 			self.binds.push((keys, actions));
 		}
 	}
+}
 
+impl Keymap {
 	/// Built-in bindings and the preset on `keyboard`; a bad
 	/// prefix adds its message to `errors`.
 	fn preset(keyboard: Keyboard, settings: &Settings, errors: &mut Vec<String>) -> Self {
@@ -1264,9 +1261,9 @@ impl Keymap {
 		for (_, actions) in &mut rows {
 			actions.sort_by_key(|a| !matches!(a, Action::Board(_) | Action::Canvas(_)));
 		}
-		map.over(rows, Under::Dropped);
+		map.window = Bindings::new(rows);
 		if keyboard == Keyboard::Web && names_keys(keyboard) {
-			map.web_grid = Some(Box::new(WebGrid::new(&prefix)));
+			map.web_grid = Some(Box::new(Bindings::web_terminal(&prefix)));
 		}
 		for table in presets::tables(settings.keymap) {
 			let rows = table.iter().flat_map(|&(keys, name)| {
@@ -1295,20 +1292,21 @@ impl Keymap {
 
 	/// Lays `layer` over the bindings. `Front` keeps every fallback;
 	/// other layers replace conflicting chords and sequences.
-	fn over(&mut self, mut layer: Layer, under: Under) {
-		if layer.is_empty() {
-			return;
-		}
-		// A block-scoped plugin never applies in a terminal. All other
-		// bindings, including unbinds and sequence prefixes, replace defaults.
+	fn over(&mut self, layer: Layer, under: Under) {
+		// Block-scoped plugins cannot run in a terminal.
 		if under != Under::Front
 			&& let Some(grid) = &mut self.web_grid
 		{
-			grid
-				.overrides
-				.extend(layer.iter().filter_map(|(keys, actions)| {
-					(keys.len() == 1 || !actions.is_empty()).then(|| keys[0].clone())
-				}));
+			grid.over(layer.clone(), under);
+		}
+		self.window.over(layer, under);
+	}
+}
+
+impl Bindings {
+	fn over(&mut self, mut layer: Layer, under: Under) {
+		if layer.is_empty() {
+			return;
 		}
 		if under == Under::Front {
 			layer.retain_mut(|(keys, actions)| {
@@ -1355,14 +1353,36 @@ impl Keymap {
 			}
 		}
 		if under != Under::Front {
+			let mut kept = 0;
+			let mut index = 0;
 			lower.retain(|(below, _)| {
-				!layer
+				let keep = !layer
 					.iter()
-					.any(|(keys, a)| takes(keys, !a.is_empty(), below))
+					.any(|(keys, a)| takes(keys, !a.is_empty(), below));
+				kept += usize::from(keep && index < self.explicit);
+				index += 1;
+				keep
 			});
+			self.explicit = kept;
 		}
+		self.explicit += layer.len();
 		layer.append(&mut lower);
 		self.binds = layer;
+		self.reindex();
+	}
+
+	fn reindex(&mut self) {
+		self.tab_modifiers.clear();
+		for (keys, actions) in &self.binds {
+			if let [chord] = keys.as_slice()
+				&& actions.iter().any(|a| matches!(a, Action::Tab(_)))
+				&& (matches!(chord.key, Key::Char('0'..='9'))
+					|| matches!(chord.key, Key::Other(code) if code.us_char().is_some_and(|c| c.is_ascii_digit())))
+				&& !self.tab_modifiers.contains(&chord.mods)
+			{
+				self.tab_modifiers.push(chord.mods);
+			}
+		}
 		self.index = self
 			.binds
 			.iter()
@@ -1375,6 +1395,10 @@ impl Keymap {
 			.filter(|(_, actions)| !actions.is_empty())
 			.flat_map(|(keys, _)| (1..keys.len()).map(|n| keys[..n].to_vec()))
 			.collect();
+	}
+
+	pub(super) fn picks_tabs(&self, mods: Modifiers) -> bool {
+		self.tab_modifiers.contains(&mods)
 	}
 
 	/// `keys`' actions in priority order (empty when unbound).
@@ -1398,11 +1422,37 @@ impl Keymap {
 		self.prefixes.contains(keys)
 	}
 
+	fn keys<'a>(&'a self, action: &'a Action) -> impl Iterator<Item = &'a [Shortcut]> + 'a {
+		self
+			.binds
+			.iter()
+			.filter(move |(_, a)| a.contains(action))
+			.map(|(k, _)| k.as_slice())
+	}
+}
+
+impl Keymap {
+	/// The window's actions in priority order.
+	pub fn get(&self, keys: &[Shortcut]) -> &[Action] {
+		self.window.get(keys)
+	}
+
+	/// Whether a window shortcut was explicitly unbound.
+	pub fn unbinds(&self, keys: &[Shortcut]) -> bool {
+		self.window.unbinds(keys)
+	}
+
+	/// Whether these keys start a sequence.
+	pub fn starts(&self, keys: &[Shortcut]) -> bool {
+		self.window.starts(keys)
+	}
+
 	/// A scoped shortcut must leave every sequence intact, including
 	/// prefixes on a physical key that also matches its character.
 	pub(super) fn scoped_chord(&self, keys: &[Shortcut]) -> bool {
 		keys.len() == 1
 			&& !self
+				.window
 				.prefixes
 				.iter()
 				.any(|prefix| takes(keys, false, prefix))
@@ -1410,38 +1460,34 @@ impl Keymap {
 
 	/// Every bound key with its actions, in display order.
 	pub fn binds(&self) -> &[(Vec<Shortcut>, Vec<Action>)] {
-		&self.binds
+		&self.window.binds
 	}
 
-	/// Shared settings edit the union of the window and active grid defaults.
+	fn contexts(&self) -> impl Iterator<Item = &Bindings> {
+		std::iter::once(&self.window).chain(self.web_grid.as_deref())
+	}
+
+	/// Deduplicate only for display, never when comparing or saving actions.
 	pub(super) fn settings_bindings(&self) -> impl Iterator<Item = &(Vec<Shortcut>, Vec<Action>)> {
-		self
-			.binds
-			.iter()
-			.chain(self.web_grid.iter().flat_map(|grid| {
-				grid
-					.defaults
-					.iter()
-					.filter(|(keys, _)| grid.active(&keys[0]))
-			}))
+		self.contexts().flat_map(|table| &table.binds)
 	}
 
-	/// Recording a window default explicitly can change its terminal action.
 	pub(super) fn already_bound(&self, keys: &[Shortcut], action: &Action) -> bool {
-		self.get(keys).contains(action)
-			&& match (&self.web_grid, keys) {
-				(Some(grid), [chord]) if !grid.overridden(chord) => grid.get(chord).contains(action),
-				_ => true,
-			}
+		self
+			.contexts()
+			.all(|table| table.get(keys).contains(action))
+	}
+
+	pub(super) fn changed(&self, defaults: &Self, keys: &[Shortcut], action: &Action) -> bool {
+		self
+			.contexts()
+			.zip(defaults.contexts())
+			.any(|(now, was)| now.get(keys).contains(action) != was.get(keys).contains(action))
 	}
 
 	/// The keys bound to `action`, the ones to show first first.
 	pub fn keys<'a>(&'a self, action: &'a Action) -> impl Iterator<Item = &'a [Shortcut]> + 'a {
-		self
-			.binds
-			.iter()
-			.filter(move |(_, a)| a.contains(action))
-			.map(|(keys, _)| keys.as_slice())
+		self.window.keys(action)
 	}
 }
 
@@ -1718,13 +1764,14 @@ fn remove_scoped(
 /// sequence (the views run them, a press at a time), and a chord bound
 /// beside sequences it starts.
 fn user_layer(
-	map: &Keymap,
+	map: &mut Keymap,
 	plugin: &PluginKeys,
 	keybinds: &BTreeMap<String, Binding>,
 	errors: &mut Vec<String>,
 ) -> Layer {
 	let mut layer = Layer::new();
 	let mut names: Vec<&str> = Vec::new();
+	let mut removed = false;
 	for (spelled, binding) in keybinds {
 		let keys = match keybind_keys(map.keyboard, spelled) {
 			Ok(keys) => keys,
@@ -1733,6 +1780,22 @@ fn user_layer(
 				continue;
 			},
 		};
+		if let Binding::Remove { remove } = binding {
+			for name in remove {
+				match name.parse::<Action>() {
+					Ok(action) => {
+						for table in std::iter::once(&mut map.window).chain(map.web_grid.as_deref_mut()) {
+							if let Some(&i) = table.index.get(&keys) {
+								table.binds[i].1.retain(|a| *a != action);
+								removed = true;
+							}
+						}
+					},
+					Err(err) => errors.push(format!("`{spelled}`: {err}")),
+				}
+			}
+			continue;
+		}
 		let mut actions: Vec<Action> = binding
 			.actions()
 			.iter()
@@ -1770,6 +1833,11 @@ fn user_layer(
 		}
 		layer.push((keys, actions));
 		names.push(spelled);
+	}
+	if removed {
+		for table in std::iter::once(&mut map.window).chain(map.web_grid.as_deref_mut()) {
+			table.reindex();
+		}
 	}
 	let starts: Vec<bool> = layer
 		.iter()
@@ -2231,9 +2299,52 @@ fn keeps_block_tabs(below: &Action, action: &Action) -> bool {
 /// Takes `action` off `keys` in `settings`' `keybinds`; they keep running
 /// whatever else they did.
 pub fn unbind(settings: &mut Settings, keys: &[Shortcut], action: &Action) {
-	let mut actions = Keymap::new(settings, &plugin_binds()).0.get(keys).to_vec();
-	actions.retain(|a| a != action);
-	rebind(settings, keys, actions);
+	let map = Keymap::new(settings, &plugin_binds()).0;
+	remove_actions(settings, &map, keys, |a| a == action);
+}
+
+fn remove_actions(
+	settings: &mut Settings,
+	map: &Keymap,
+	keys: &[Shortcut],
+	remove: impl Fn(&Action) -> bool,
+) {
+	let actions = map.get(keys);
+	if let Some(grid) = &map.web_grid
+		&& grid.get(keys) != actions
+	{
+		// A replacement list would export one context's defaults to the
+		// other. Store the edit relative to the inherited bindings instead.
+		let mut removed = Vec::new();
+		settings.keybinds.retain(|spelled, binding| {
+			if !keybind_keys(map.keyboard, spelled).is_ok_and(|k| k == keys) {
+				return true;
+			}
+			if let Binding::Remove { remove } = binding {
+				removed.append(remove);
+			}
+			false
+		});
+		for action in actions.iter().chain(grid.get(keys)).filter(|a| remove(a)) {
+			let name = action.to_string();
+			if !removed.contains(&name) {
+				removed.push(name);
+			}
+		}
+		settings
+			.keybinds
+			.insert(keybind_name(map.keyboard, keys), Binding::Remove { remove: removed });
+	} else {
+		let kept = actions.iter().filter(|a| !remove(a)).cloned().collect();
+		if map.web_grid.is_some() {
+			settings
+				.keybinds
+				.retain(|name, _| !keybind_keys(map.keyboard, name).is_ok_and(|k| k == keys));
+			store_binding(settings, map.keyboard, keys, kept);
+		} else {
+			rebind_on(map.keyboard, settings, keys, kept);
+		}
+	}
 }
 
 /// Gives `action` its default keys (including the plugins' bindings) back
@@ -2245,40 +2356,33 @@ pub fn reset(settings: &mut Settings, action: &Action) {
 
 fn reset_on(keyboard: Keyboard, settings: &mut Settings, action: &Action, plugin: &PluginKeys) {
 	let defaults = Keymap::layered(keyboard, settings, plugin, &BTreeMap::new()).0;
-	// Remove overrides on terminal defaults, rather than writing their
-	// actions into the window (where the same chord may do something else).
-	if let Some(grid) = &defaults.web_grid {
-		let restore: Vec<_> = grid
-			.defaults
-			.iter()
-			.filter(|(keys, actions)| actions.contains(action) && grid.active(&keys[0]))
-			.map(|(keys, _)| super::keys::binding_press(&keys[0]))
-			.collect();
-		settings.keybinds.retain(|name, _| {
-			!keybind_keys(keyboard, name).is_ok_and(|keys| {
-				restore
-					.iter()
-					.any(|press| super::keys::chords(press).any(|c| c == keys[0]))
-			})
-		});
-	}
 	let current = Keymap::on(keyboard, settings, plugin).0;
 	let mut touched: Vec<&[Shortcut]> = Vec::new();
-	for (keys, _) in current.binds().iter().chain(defaults.binds()) {
-		let differs = current.get(keys).contains(action) != defaults.get(keys).contains(action);
+	for (keys, _) in current
+		.settings_bindings()
+		.chain(defaults.settings_bindings())
+	{
+		let differs = current.changed(&defaults, keys, action);
 		if differs && !touched.contains(&keys.as_slice()) {
 			touched.push(keys);
 		}
 	}
 	for keys in touched {
-		let mut actions = defaults.get(keys).to_vec();
-		if defaults.web_grid.is_some() && actions.contains(action) {
-			// Removing the override restores each context's own defaults.
-			settings.keybinds.retain(|spelled, _| {
-				!keybind_keys(keyboard, spelled).is_ok_and(|other| takes(keys, true, &other))
+		if defaults.web_grid.is_some() && defaults.contexts().any(|t| t.get(keys).contains(action)) {
+			let name = action.to_string();
+			settings.keybinds.retain(|spelled, binding| {
+				if !keybind_keys(keyboard, spelled).is_ok_and(|other| takes(keys, true, &other)) {
+					return true;
+				}
+				if let Binding::Remove { remove } = binding {
+					remove.retain(|a| a != &name);
+					return !remove.is_empty();
+				}
+				false
 			});
 			continue;
 		}
+		let mut actions = defaults.get(keys).to_vec();
 		if !actions.contains(action) {
 			actions = current.get(keys).to_vec();
 			actions.retain(|a| a != action);
@@ -2314,44 +2418,11 @@ pub fn clear_all(settings: &mut Settings) {
 }
 
 fn clear_bindings(settings: &mut Settings, current: &Keymap) {
-	if let Some(grid) = &current.web_grid {
-		// An unbind applies in both contexts. Keep essentials from either
-		// (Ctrl+Shift+P is Show commands in the window, Palette in the grid).
-		let cleared: HashSet<_> = current
-			.settings_bindings()
-			.filter(|(_, actions)| !actions.iter().all(essential))
-			.map(|(keys, _)| keys.as_slice())
-			.collect();
-		settings.keybinds.retain(|spelled, _| {
-			!keybind_keys(current.keyboard, spelled)
-				.is_ok_and(|keys| cleared.contains(keys.as_slice()))
-		});
-		for keys in cleared {
-			let mut kept: Vec<_> = current
-				.get(keys)
-				.iter()
-				.filter(|a| essential(a))
-				.cloned()
-				.collect();
-			if let [chord] = keys
-				&& !grid.overridden(chord)
-			{
-				for action in grid.get(chord).iter().filter(|a| essential(a)) {
-					if !kept.contains(action) {
-						kept.push(action.clone());
-					}
-				}
-			}
-			store_binding(settings, current.keyboard, keys, kept);
+	let mut cleared = HashSet::new();
+	for (keys, actions) in current.settings_bindings() {
+		if !actions.iter().all(essential) && cleared.insert(keys) {
+			remove_actions(settings, current, keys, |a| !essential(a));
 		}
-		return;
-	}
-	for (keys, actions) in current.binds() {
-		if actions.iter().all(essential) {
-			continue;
-		}
-		let kept = actions.iter().filter(|a| essential(a)).cloned().collect();
-		rebind(settings, keys, kept);
 	}
 }
 
@@ -2393,11 +2464,10 @@ fn rebind_on(host: Keyboard, settings: &mut Settings, keys: &[Shortcut], actions
 			.is_none_or(|other| other != keys && !(runs && takes(keys, true, &other)))
 	});
 	let below = Keymap::on(host, settings, &plugin_binds()).0;
-	if below.get(keys) == actions.as_slice()
-		&& match (&below.web_grid, keys) {
-			(Some(grid), [chord]) if !grid.overridden(chord) => grid.get(chord) == actions.as_slice(),
-			_ => true,
-		} {
+	if below
+		.contexts()
+		.all(|table| table.get(keys) == actions.as_slice())
+	{
 		return;
 	}
 	store_binding(settings, host, keys, actions);
@@ -2822,6 +2892,203 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn web_removing_a_shortcut_keeps_the_other_context_after_reload() {
+		with_web_defaults(|| {
+			let chord = keys("cmd+shift+d");
+			let right = Action::Run(Command::SplitRight);
+			let down = Action::Run(Command::SplitDown);
+			for remove in [&down, &right] {
+				let mut settings = Settings::default();
+				remove_actions(&mut settings, &current(), &chord, |a| a == remove);
+				settings.keybinds =
+					serde_json::from_str(&serde_json::to_string(&settings.keybinds).unwrap()).unwrap();
+				let (map, errors) = Keymap::on(Keyboard::Web, &settings, &PluginKeys::default());
+				assert!(errors.is_empty(), "{errors:?}");
+				let press = dispatch::binding_press(&chord[0]);
+				let split = |a: &Action| *a == down || *a == right;
+				assert_eq!(
+					map.pane_action(false, &press, split),
+					(remove == &right).then(|| down.clone())
+				);
+				assert_eq!(
+					map.pane_action(true, &press, split),
+					(remove == &down).then(|| right.clone())
+				);
+			}
+		});
+	}
+
+	#[test]
+	fn web_reset_restores_a_chord_extended_to_a_second_context() {
+		with_web_defaults(|| {
+			let defaults = current();
+			let zoom = Action::Run(Command::Zoom);
+			let chord = keys("cmd+shift+enter");
+			let mut settings = Settings::default();
+			let plugin = PluginKeys::default();
+			rebind_on(Keyboard::Web, &mut settings, &chord, vec![zoom.clone()]);
+			let map = Keymap::on(Keyboard::Web, &settings, &plugin).0;
+			assert!(map.already_bound(&chord, &zoom));
+			assert!(map.changed(&defaults, &chord, &zoom), "Zoom offers Reset");
+			reset_on(Keyboard::Web, &mut settings, &zoom, &plugin);
+			let restored = Keymap::on(Keyboard::Web, &settings, &plugin).0;
+			assert!(!restored.changed(&defaults, &chord, &zoom));
+			assert!(restored.get(&chord).contains(&zoom));
+			assert_eq!(restored.pane(true).get(&chord), [Action::Run(Command::SplitRight)]);
+		});
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn web_unbound_prefix_waits_and_logical_unbind_covers_a_uk_digit() {
+		with_web_defaults(|| {
+			let (mut app, sent) = web_window();
+			let settings = user(&[
+				("cmd+d", one("unbind")),
+				("cmd+d>x", one("split_right")),
+				("cmd+shift+3", one("unbind")),
+			]);
+			let (map, errors) = Keymap::on(Keyboard::Web, &settings, &PluginKeys::default());
+			assert!(errors.is_empty(), "{errors:?}");
+			CURRENT.set(Rc::new(map));
+			let input = app
+				.stage
+				.grid(&app.ui, app.session.focus_id().unwrap())
+				.unwrap()
+				.input();
+			app.ui.focus(input);
+			let pound = KeyPress {
+				key:      Key::Char('£'),
+				mods:     Modifiers { primary: true, shift: true, ..Default::default() },
+				physical: Physical { code: Code::Digit3, unshifted: None },
+			};
+			assert_eq!(dispatch::resolve(&app, &pound), None);
+			sent.lock().clear();
+			assert!(web_down(&mut app, Key::Char('d'), Code::KeyD, true, false));
+			assert!(dispatch::sequence_under_way(&app.ui));
+			assert!(
+				!sent
+					.lock()
+					.iter()
+					.any(|r| matches!(r, crate::daemon::wire::Request::Input { .. }))
+			);
+			assert!(web_down(&mut app, Key::Char('x'), Code::KeyX, false, false));
+			assert!(app.session.focused_in_split());
+		});
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn web_ctrl_c_overrides_beat_selection_copy() {
+		with_web_defaults(|| {
+			for action in ["new_tab", "unbind"] {
+				let (mut app, sent) = web_window();
+				let id = app.session.focus_id().unwrap();
+				let input = app.stage.grid(&app.ui, id).unwrap().input();
+				app.ui.focus(input);
+				let settings = user(&[("cmd+c", one(action))]);
+				CURRENT.set(Rc::new(Keymap::on(Keyboard::Web, &settings, &PluginKeys::default()).0));
+				let screen = app
+					.session
+					.pane_mut(id)
+					.unwrap()
+					.term
+					.as_mut()
+					.unwrap()
+					.screen_mut();
+				screen.feed(b"\x1b[2J\x1b[Hselected");
+				screen.select((0, 0), (0, 7));
+				sent.lock().clear();
+				assert!(web_down(&mut app, Key::Char('c'), Code::KeyC, true, false));
+				if action == "new_tab" {
+					assert_ne!(app.session.focus_id(), Some(id));
+				} else {
+					assert!(sent.lock().iter().any(|r| matches!(r,
+						crate::daemon::wire::Request::Input { bytes, .. } if bytes.as_ref() == b"\x03")));
+				}
+				let mut requests = Vec::new();
+				app.ui.drain_host_requests(&mut requests);
+				assert!(
+					!requests
+						.iter()
+						.any(|r| matches!(r, stencil_ui::HostRequest::Clipboard { .. }))
+				);
+			}
+		});
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn web_pending_undo_reopens_notes_and_canvases_from_the_grid() {
+		use crate::view::{canvas, file};
+		with_web_defaults(|| {
+			for note in [true, false] {
+				let (mut app, _) = web_window();
+				let shell = app.session.focus_id().unwrap();
+				let closed = if note {
+					app.session.new_note().unwrap()
+				} else {
+					app.session
+						.new_canvas(crate::session::file::Where::Beside)
+						.unwrap()
+				};
+				let pane = app.session.pane(closed).unwrap();
+				let document = pane.file().map(|b| b.file.clone());
+				let drawing = pane.canvas().map(|b| b.canvas.clone());
+				let host = app.session.current_host();
+				let showing = |app: &Tern| match (&document, &drawing) {
+					(Some(file), None) => app.session.blocks_showing(file),
+					(None, Some(name)) => app.session.canvas_blocks(host, name),
+					_ => unreachable!(),
+				};
+				file::close_now(&mut app, closed);
+				assert!(showing(&app).is_empty());
+				assert!(file::note_undo_pending(&app) || canvas::undo_pending(&app));
+				let input = app.stage.grid(&app.ui, shell).unwrap().input();
+				app.ui.focus(input);
+				assert_eq!(Command::ReopenNote.pane_shortcut(true), "Ctrl+Z");
+				assert!(web_down(&mut app, Key::Char('z'), Code::KeyZ, true, false));
+				assert!(!file::note_undo_pending(&app) && !canvas::undo_pending(&app));
+				let reopened = showing(&app);
+				assert_eq!(reopened.len(), 1, "restored {document:?} {drawing:?}");
+				assert_eq!(app.session.tab_of(reopened[0]), app.session.tab_of(shell));
+				app.session.focus(shell);
+				app.ui.focus(input);
+				assert_eq!(dispatch::resolve(&app, &dispatch::binding_press(&keys("cmd+z")[0])), None);
+			}
+		});
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn web_tab_badges_follow_the_focused_table_and_carly_keeps_both_taps() {
+		with_web_defaults(|| {
+			let (mut app, _) = web_window();
+			let input = app
+				.stage
+				.grid(&app.ui, app.session.focus_id().unwrap())
+				.unwrap()
+				.input();
+			app.ui.focus(input);
+			assert_eq!(Command::Carly.pane_keys(true), ["Ctrl", Kbds::THEN, "Ctrl"]);
+			let ctrl =
+				|app: &mut Tern| web_down(app, Key::Other(Code::MetaLeft), Code::MetaLeft, true, false);
+			ctrl(&mut app);
+			assert!(!crate::view::tabbar::numbers_held(&app));
+			web_down(&mut app, Key::Other(Code::ShiftLeft), Code::ShiftLeft, true, true);
+			assert!(crate::view::tabbar::numbers_held(&app));
+			let now = app.ui.now;
+			app.ui.update(now + 600.0);
+			app.ui.run_callbacks();
+			app.drain_deferred();
+			assert!(crate::view::tabbar::numbers(&app));
+			crate::view::find::open(&mut app);
+			ctrl(&mut app);
+			assert!(crate::view::tabbar::numbers_held(&app));
+		});
+	}
+
+	#[test]
 	fn web_terminal_tries_surviving_overrides_in_press_order() {
 		with_web_defaults(|| {
 			let mut app = Tern::new(crate::session::Session::new(
@@ -3022,6 +3289,20 @@ pub(super) mod tests {
 			.copied()
 			.collect();
 		assert_eq!(bytes, b"\x03\x01\x04\x0c\x16");
+		sent.lock().clear();
+		let mut cleared = Settings::default();
+		clear_bindings(&mut cleared, &current());
+		let (map, errors) = Keymap::on(Keyboard::Web, &cleared, &PluginKeys::default());
+		assert!(errors.is_empty(), "{errors:?}");
+		let defaults = CURRENT.replace(Rc::new(map));
+		assert!(ctrl(&mut app, 'a'));
+		assert!(
+			sent
+				.lock()
+				.iter()
+				.any(|r| matches!(r, Request::Input { bytes, .. } if bytes.as_ref() == b"\x01"))
+		);
+		CURRENT.set(defaults);
 		sent.lock().clear();
 		assert!(!web_down(&mut app, Key::Char('V'), Code::KeyV, true, true));
 		assert!(!web_down(&mut app, Key::Other(Code::Insert), Code::Insert, false, true));

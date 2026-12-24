@@ -5,8 +5,8 @@
 //! before all of this (`TermPolicy::keeps`): Tern's keymap sends macOS
 //! line editing (⌘⌫ as `^U`) that way, so it holds under the kitty protocol.
 //!
-//! Presses are read as the physical keys held ([`Modifiers::physical`] under
-//! [`Keyboard::keymap`]). The PC hosts (Windows, Linux) report Ctrl as
+//! Presses are read as the physical keys held ([`Modifiers::physical`] by
+//! the host's keymap, the viewer's on the web). PC hosts report Ctrl as
 //! [`Modifiers::primary`], the platform's shortcut key like ⌘, and the
 //! Windows/Super key as `secondary`; a terminal swaps them back, so Ctrl+C
 //! sends `^C` and Ctrl+D, Ctrl+W and Ctrl+L reach the program, Ctrl+Shift+C
@@ -52,8 +52,8 @@ pub enum Keyboard {
 	/// Linux and Android: `primary` is Ctrl, `secondary` the Super (Meta) key;
 	/// `AltGr` is a level of its own (no modifier the grid sees).
 	Linux,
-	/// The web client. Plain Ctrl letters in a PC browser go to the
-	/// program. Other shortcuts keep the web convention. Alt is always Alt.
+	/// The web client. The grid reads physical keys by the browser's
+	/// platform. Alt is always Alt.
 	Web,
 	/// macOS read as on PCs, for Ctrl and ⌘ swapped system-wide (Karabiner,
 	/// Modifier Keys): `primary` is the Ctrl key, `secondary` ⌘; Option types or
@@ -106,15 +106,24 @@ impl Keyboard {
 		}
 	}
 
-	/// A plain Ctrl letter in a PC browser. Leave Ctrl+Alt (including
-	/// AltGr), shifted shortcuts and the rest of the window alone.
+	/// The web driver reports modifiers by the viewer's platform. Decode
+	/// every unclaimed press that way, not just shortcut letters.
+	fn grid_keymap(self) -> Keymap {
+		match self {
+			Self::Web => stencil_kit::shortcut_keymap(),
+			_ => self.keymap(),
+		}
+	}
+
+	/// A plain Ctrl letter in a PC browser, for hosts claiming a shortcut
+	/// before the grid handles it.
 	pub fn web_ctrl_letter(self, press: &KeyPress) -> bool {
 		let m = press.mods;
 		self == Self::Web
 			&& m.primary
 			&& !(m.alt || m.secondary || m.shift)
 			&& matches!(press.latin_key(), Key::Char(c) if c.is_ascii_alphabetic())
-			&& stencil_kit::shortcut_keymap() == Keymap::Pc
+			&& self.grid_keymap() == Keymap::Pc
 	}
 }
 
@@ -189,15 +198,12 @@ pub fn press(
 	let key = &pressed.key;
 	let latin = pressed.latin_key();
 	let alt = option.is_alt(keyboard, pressed.mods);
-	let mods = pressed.mods.physical(if keyboard.web_ctrl_letter(pressed) {
-		Keymap::Pc
-	} else {
-		keyboard.keymap()
-	});
+	let keymap = keyboard.grid_keymap();
+	let mods = pressed.mods.physical(keymap);
 	let m = encoded(mods);
 	if mods.meta {
 		let plain = !mods.ctrl && !mods.alt && !mods.shift;
-		if !keyboard.is_pc() {
+		if keymap == Keymap::Apple {
 			match latin {
 				Key::Char('c') if plain => return Press::Copy,
 				_ if is_system_chord(latin, mods) => return Press::App,
@@ -657,6 +663,17 @@ mod tests {
 	}
 
 	#[test]
+	fn web_clipboard_chords_stay_with_the_grid_even_under_kitty() {
+		let pc = stencil_kit::shortcut_keymap() == Keymap::Pc;
+		let copy = Modifiers { primary: true, shift: pc, ..Modifiers::default() };
+		for kitty in [false, true] {
+			let on = |key| press(Keyboard::Web, key, copy, false, OptionAsAlt::Off, kitty);
+			assert_eq!(on(Key::Char('c')), Press::Copy);
+			assert_eq!(on(Key::Char('v')), Press::App);
+		}
+	}
+
+	#[test]
 	fn word_deletes_reach_the_program_as_xterm_sends_them() {
 		let bytes = |press: Press| {
 			let Press::Send(key, mods) = press else {
@@ -702,8 +719,13 @@ mod tests {
 		// German AltGr+Q types `@`; the key reads as its own `q`.
 		assert_eq!(on(Keyboard::Windows, Key::Char('q')), Press::Text);
 		assert_eq!(on(Keyboard::Windows, Key::Char('@')), Press::Text);
-		// Browser AltGr stays with browser text input, not the Ctrl-letter path.
-		assert_eq!(on(Keyboard::Web, Key::Char('q')), Press::App);
+		// The PC browser driver keeps AltGraph text out of keydown. A
+		// genuine Ctrl+Alt chord that reaches the grid is still a chord.
+		let web = match stencil_kit::shortcut_keymap() {
+			Keymap::Pc => Press::Send(TermKey::Char('q'), Mods::CTRL | Mods::ALT),
+			Keymap::Apple => Press::App,
+		};
+		assert_eq!(on(Keyboard::Web, Key::Char('q')), web);
 		assert_eq!(
 			on(Keyboard::Windows, Key::Left),
 			Press::Send(TermKey::Left, Mods::CTRL | Mods::ALT)

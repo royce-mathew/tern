@@ -705,7 +705,10 @@ fn rows(settings: &Settings, plugins: &PluginCommands, plugin_keys: &PluginKeys)
 	let mut tabs_changed = false;
 	for action in all {
 		let (now, was) = (bound.get(action), by_default.get(action));
-		let changed = now.len() != was.len() || now.iter().any(|s| !was.contains(s));
+		let changed = now
+			.iter()
+			.chain(was)
+			.any(|keys| keymap.changed(&defaults, keys, action));
 		if let Action::Tab(n) = action {
 			tabs_changed |= changed;
 			for &keys in now {

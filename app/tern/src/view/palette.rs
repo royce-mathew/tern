@@ -624,10 +624,11 @@ enum PaletteAct {
 /// Synchronous key routing uses the same rows as the option slots.
 #[derive(Clone, Default)]
 struct PaletteKeyState {
-	scope:  Scope,
-	back:   Option<Scope>,
-	offers: Offers,
-	rows:   Rows,
+	terminal: bool,
+	scope:    Scope,
+	back:     Option<Scope>,
+	offers:   Offers,
+	rows:     Rows,
 }
 
 /// Supplies the palette's app-specific candidates and ranking.
@@ -768,10 +769,11 @@ fn sync_key_state(app: &mut Tern) {
 		return;
 	};
 	let state = PaletteKeyState {
-		scope:  app.palette.scope,
-		back:   app.palette.back,
-		offers: Offers::of(app),
-		rows:   Rc::clone(&app.palette.rows),
+		terminal: app.palette.terminal,
+		scope:    app.palette.scope,
+		back:     app.palette.back,
+		offers:   Offers::of(app),
+		rows:     Rc::clone(&app.palette.rows),
 	};
 	app.ui.set_state(handle.root, state);
 }
@@ -3062,7 +3064,7 @@ fn path_items(app: &Tern, query: &str) -> Vec<Item> {
 	set_targets(app, vec![(file, line, col)]);
 	let split_key: Shortcut = "cmd+enter".parse().expect("palette chords parse");
 	let split_press = stencil_ui::KeyPress::new(split_key.key, split_key.mods);
-	let show_split_key = palette_chord_action(&split_press).is_none();
+	let show_split_key = palette_chord_action(app.palette.terminal, &split_press).is_none();
 	[
 		(
 			false,
@@ -3524,37 +3526,36 @@ pub(super) fn ctrl_key(ev: &Event) -> bool {
 	held.ctrl && !held.meta && !held.alt
 }
 
-fn palette_chord_action(press: &stencil_ui::KeyPress) -> Option<super::keymap::Action> {
-	let keymap = super::keymap::current();
-	for shortcut in Shortcut::pressed(press) {
-		for action in keymap.get(&[shortcut]) {
-			if matches!(
-				action,
-				super::keymap::Action::Palette
-					| super::keymap::Action::Run(
-						Command::SwitchSession
-							| Command::FindPane
-							| Command::ShowRunning
-							| Command::ShowCommands
-					)
-			) {
-				return Some(action.clone());
-			}
-		}
-	}
-	None
+fn palette_chord_action(
+	terminal: bool,
+	press: &stencil_ui::KeyPress,
+) -> Option<super::keymap::Action> {
+	super::keymap::current().pane_action(terminal, press, |action| {
+		matches!(
+			action,
+			super::keymap::Action::Palette
+				| super::keymap::Action::Run(
+					Command::SwitchSession
+						| Command::FindPane
+						| Command::ShowRunning
+						| Command::ShowCommands
+				)
+		)
+	})
 }
 
 /// Handles scope cycling, command-prefix backtracking and session shortcuts.
 fn palette_key(doc: &mut Document, ev: &mut Event, handle: PaletteHandle) -> bool {
-	if let Some(action) = ev.key_press().as_ref().and_then(palette_chord_action) {
-		crate::view::defer(doc, move |app| super::keys::run(app, action));
-		return true;
-	}
 	let state = doc
 		.state::<PaletteKeyState>(handle.root)
 		.cloned()
 		.unwrap_or_default();
+	if let Some(press) = ev.key_press()
+		&& let Some(action) = palette_chord_action(state.terminal, &press)
+	{
+		crate::view::defer(doc, move |app| super::keys::run(app, action));
+		return true;
+	}
 	let empty = doc.input_value(handle.input).is_empty();
 	if ev.key == Some(Key::Backspace)
 		&& empty
@@ -3609,6 +3610,38 @@ fn palette_key(doc: &mut Document, ev: &mut Event, handle: PaletteHandle) -> boo
 mod tests {
 	use super::{Action, Command, Scope, Tern};
 	use crate::{session::Session, settings::Settings};
+
+	#[cfg(native)]
+	#[test]
+	fn web_terminal_shortcuts_toggle_and_switch_scopes_with_focus_in_the_palette() {
+		use stencil_ui::Key;
+
+		use crate::view::keymap::{tests::web_down, with_web_defaults};
+
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		with_web_defaults(|| {
+			app.render();
+			let input = app
+				.stage
+				.grid(&app.ui, app.session.focus_id().unwrap())
+				.unwrap()
+				.input();
+			for (key, scope) in [(Key::Char('P'), Scope::All), (Key::Space, Scope::Sessions)] {
+				app.ui.focus(input);
+				for (press, expected) in [
+					(key, Some(scope)),
+					(Key::F(1), Some(Scope::Commands)),
+					(key, Some(scope)),
+					(key, None),
+				] {
+					assert!(web_down(&mut app, press, press.us_physical().0, true, true));
+					app.render();
+					assert_eq!(super::is_open(&app).then(|| super::scope(&app)), expected);
+				}
+			}
+		});
+	}
 
 	#[cfg(native)]
 	#[test]

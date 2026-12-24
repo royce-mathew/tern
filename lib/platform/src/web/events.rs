@@ -451,14 +451,49 @@ fn gesture(shared: &Shared, event: &web_sys::Event, phase: ScrollPhase) {
 	shared.dispatch_all([magnify, rotate].into_iter().flatten());
 }
 
-/// Text input delivers IME and AltGr characters through `input`. Do not
+/// Physical keys whose initial press went to the browser's text system.
+/// Keep the DOM codes: distinct layout keys can both map to
+/// `Code::Unidentified`.
+#[derive(Default)]
+pub(super) struct TextKeys(Vec<String>);
+
+impl TextKeys {
+	/// Repeats may start typing after a modifier change, but never take
+	/// ownership of a release the app is expecting.
+	fn press(&mut self, code: String, repeat: bool, text: bool) -> bool {
+		if repeat {
+			return text || self.0.contains(&code);
+		}
+		self.release(&code);
+		if text {
+			self.0.push(code);
+		}
+		text
+	}
+
+	/// Whether the browser owns this release, regardless of current modifiers.
+	fn release(&mut self, code: &str) -> bool {
+		let Some(index) = self.0.iter().position(|held| held == code) else {
+			return false;
+		};
+		self.0.swap_remove(index);
+		true
+	}
+}
+
+/// Text input delivers IME and `AltGr` characters through `input`. Do not
 /// dispatch the same press as a shortcut. Raw keyboard views have no caret.
-fn text_key(shared: &Shared, event: &KeyboardEvent) -> bool {
-	event.is_composing()
-		|| event.key_code() == IME_KEY_CODE
+fn text_key(shared: &Shared, event: &KeyboardEvent, down: bool) -> bool {
+	let ime = event.is_composing() || event.key_code() == IME_KEY_CODE;
+	let mut keys = shared.text_keys.borrow_mut();
+	if !down {
+		return (!keys.0.is_empty() && keys.release(&event.code())) || ime;
+	}
+	let text = ime
 		|| (shared.caret.get().is_some()
 			&& shared.keymap == crate::Keymap::Pc
-			&& input::alt_graph_text(event))
+			&& input::alt_graph_text(event));
+	(text || !keys.0.is_empty()) && keys.press(event.code(), event.repeat(), text)
 }
 
 /// Key-down: [`Event::Key`] first, then (unconsumed) the installed menu's
@@ -467,7 +502,7 @@ fn text_key(shared: &Shared, event: &KeyboardEvent) -> bool {
 /// everything else unconsumed falls through to the browser.
 fn key_down(shared: &Shared, event: &web_sys::Event) {
 	let event: &KeyboardEvent = event.unchecked_ref();
-	if text_key(shared, event) {
+	if text_key(shared, event, true) {
 		return;
 	}
 	let key = input::key(event, shared.keymap);
@@ -572,7 +607,7 @@ fn browser_clipboard_key(command: &Command, key: Key, mods: Modifiers) -> bool {
 /// Key-up: [`Event::Key`] with `down: false`.
 fn key_up(shared: &Shared, event: &web_sys::Event) {
 	let event: &KeyboardEvent = event.unchecked_ref();
-	if text_key(shared, event) {
+	if text_key(shared, event, false) {
 		return;
 	}
 	let key = input::key(event, shared.keymap);
@@ -769,5 +804,32 @@ fn reduce_motion_change(shared: &Shared, event: &web_sys::Event) {
 	let on = list.unchecked_into::<MediaQueryList>().matches();
 	if shared.reduce_motion.replace(on) != on {
 		shared.dispatch(Event::ReduceMotion(on));
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::TextKeys;
+
+	#[test]
+	fn releasing_alt_graph_first_keeps_repeats_and_release_with_text() {
+		let mut keys = TextKeys::default();
+		assert!(keys.press("AltRight".into(), false, true));
+		assert!(keys.press("KeyQ".into(), false, true));
+		assert!(keys.release("AltRight"));
+		assert!(keys.press("KeyQ".into(), true, false));
+		assert!(keys.release("KeyQ"));
+		assert!(!keys.press("KeyQ".into(), false, false));
+		assert!(!keys.release("KeyQ"));
+	}
+
+	#[test]
+	fn alt_graph_repeat_does_not_steal_space_release() {
+		let mut keys = TextKeys::default();
+		assert!(!keys.press("Space".into(), false, false));
+		assert!(keys.press("AltRight".into(), false, true));
+		assert!(keys.press("Space".into(), true, true));
+		assert!(!keys.release("Space"));
+		assert!(keys.release("AltRight"));
 	}
 }

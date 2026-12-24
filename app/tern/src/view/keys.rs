@@ -389,25 +389,9 @@ fn advance_in(
 			.focused()
 			.and_then(|n| doc.edit_context(n))
 			.is_some_and(|context| !context.read_only);
-	if let Some(grid) = &keymap.web_grid
-		&& grid_focused(doc)
-	{
-		// Check every spelling before trying a physical default: a recorded
-		// £ or ! must win over Ctrl+Shift+Digit3 or Digit1.
-		let mut overrides = grid_overrides(grid, press).peekable();
-		if overrides.peek().is_some() {
-			return first_of(
-				keymap,
-				overrides.take_while(|c| !keymap.unbinds(std::slice::from_ref(c))),
-				here,
-			);
-		}
-		let action = chords(press)
-			.chain(web_base(press))
-			.find_map(|chord| grid.get(&chord).iter().find(|a| here(a)));
-		return (action.cloned().map(Resolved::Run), Sequence::default());
-	}
-	first(keymap, press, |action| here(action) && !(typing && keymap.native_action(action)))
+	keymap.first_in(grid_focused(doc), press, |action| {
+		here(action) && !(typing && keymap.native_action(action))
+	})
 }
 
 fn grid_focused(doc: &Document) -> bool {
@@ -492,21 +476,52 @@ fn web_base(press: &KeyPress) -> Option<Shortcut> {
 	})
 }
 
-pub(super) fn grid_overrides<'a>(
-	grid: &'a keymap::WebGrid,
-	press: &'a KeyPress,
-) -> impl Iterator<Item = Shortcut> + 'a {
-	chords(press)
-		.chain(web_base(press))
-		.filter(|c| grid.overridden(c))
+impl Keymap {
+	/// Explicit spellings take priority over physical defaults. A UK £
+	/// binding can take Digit3 even if the browser omits the base character.
+	fn first_in(
+		&self,
+		terminal: bool,
+		press: &KeyPress,
+		here: impl Fn(&Action) -> bool,
+	) -> (Option<Resolved>, Sequence) {
+		if !terminal || self.web_grid.is_none() {
+			return first(self, press, here);
+		}
+		let table = self.pane(true);
+		let candidates = || chords(press).chain(web_base(press));
+		let explicit = self.grid_override(press);
+		first_of(table, candidates().filter(|c| !explicit || table.explicit(c)), here)
+	}
+
+	/// Resolve a pane shortcut while an overlay has the actual focus.
+	pub(super) fn pane_action(
+		&self,
+		terminal: bool,
+		press: &KeyPress,
+		applies: impl Fn(&Action) -> bool,
+	) -> Option<Action> {
+		match self.first_in(terminal, press, applies).0 {
+			Some(Resolved::Run(action)) => Some(action),
+			_ => None,
+		}
+	}
+
+	/// Built-in grid editing and selection gestures are defaults too.
+	pub(super) fn grid_override(&self, press: &KeyPress) -> bool {
+		self.web_grid.as_ref().is_some_and(|grid| {
+			chords(press)
+				.chain(web_base(press))
+				.any(|c| grid.explicit(&c))
+		})
+	}
 }
 
-/// Whether `press` is a chord the keymap unbinds on purpose
-/// ([`Keymap::unbinds`]): it goes to the program, past the composer's own
-/// editing keys (`"ctrl+v": []` hands Ctrl+V to omp's own paste).
-pub(super) fn unbound(press: &KeyPress) -> bool {
+/// Whether a binding replaces the composer's built-in editing gesture.
+/// An explicit unbind leaves the chord to the program.
+pub(super) fn replaces_edit(press: &KeyPress) -> bool {
 	let keymap = keymap::current();
-	chords(press).any(|chord| keymap.unbinds(&[chord]))
+	keymap.grid_override(press) || chords(press).any(|chord| keymap.pane(true).unbinds(&[chord]))
 }
 
 /// Whether a sequence's last key repeats `action` on its own for
@@ -522,11 +537,11 @@ fn first(
 	press: &KeyPress,
 	here: impl Fn(&Action) -> bool,
 ) -> (Option<Resolved>, Sequence) {
-	first_of(keymap, chords(press), here)
+	first_of(keymap.pane(false), chords(press), here)
 }
 
 fn first_of(
-	keymap: &Keymap,
+	keymap: &keymap::Bindings,
 	candidates: impl IntoIterator<Item = Shortcut>,
 	here: impl Fn(&Action) -> bool,
 ) -> (Option<Resolved>, Sequence) {
@@ -538,6 +553,9 @@ fn first_of(
 		if keymap.starts(&keys) {
 			let after = Sequence { keys: keys.to_vec(), repeat_until: None };
 			return (Some(Resolved::Sequence(None)), after);
+		}
+		if keymap.unbinds(&keys) {
+			break;
 		}
 	}
 	(None, Sequence::default())
@@ -1265,6 +1283,7 @@ impl KeyContext {
 			&& m.primary
 			&& !(m.secondary || m.alt || m.shift)
 			&& matches!(press.latin_key(), Key::Char('c' | 'C'))
+			&& !self.keymap.grid_override(press)
 	}
 }
 
@@ -1632,8 +1651,9 @@ fn follow_numbers_event(doc: &mut Document, ev: &mut Event) {
 fn follow_numbers(app: &mut Tern, press: &KeyPress, down: bool) {
 	let held = tabbar::numbers_held(app);
 	let typing = option_types(app, Modifiers { alt: true, alt_right: false, ..press.mods });
-	let keyboard = app.session.settings.keyboard();
-	tabbar::hold_numbers(app, numbers(held, press, down, !typing, keyboard));
+	let map = keymap::current();
+	let table = map.pane(grid_focused(&app.ui));
+	tabbar::hold_numbers(app, numbers(held, press, down, !typing, table));
 }
 
 /// The document's capture-phase keydown listener for the keys the user gave
@@ -1958,17 +1978,15 @@ pub(super) fn keyup_app(app: &mut Tern, mods: Modifiers, time: f64, up: Option<&
 /// key's own flag before (Wayland) or after (macOS, the web) its change, so
 /// a modifier's own event sets its flag by `down`, every other key's by the
 /// flags it carries.
-fn numbers(held: bool, press: &KeyPress, down: bool, option: bool, keyboard: Keyboard) -> bool {
+fn numbers(
+	held: bool,
+	press: &KeyPress,
+	down: bool,
+	option: bool,
+	table: &keymap::Bindings,
+) -> bool {
 	let mut m = press.mods;
-	let picks = |m: Modifiers| {
-		let option_alone = option && m.alt && !m.alt_right && !(m.secondary || m.shift || m.primary);
-		let cmd = if keyboard.is_pc() {
-			m.primary && m.shift
-		} else {
-			m.primary && !m.shift
-		};
-		option_alone || (cmd && !m.alt && !m.secondary)
-	};
+	let picks = |m: Modifiers| (!m.alt || (option && !m.alt_right)) && table.picks_tabs(m);
 	match press.key {
 		Key::Other(code) if code.is_modifier() => {
 			let Some(own) = press.key.modifier() else {
@@ -3066,8 +3084,9 @@ mod tests {
 		let alt = mods(false, false, true, false);
 		let chord = KeyPress::new;
 		let option = OPTION;
+		let map = Keymap::on(Keyboard::Apple, &Default::default(), &Default::default()).0;
 		let numbers =
-			|held, press: &KeyPress, down| numbers(held, press, down, true, Keyboard::Apple);
+			|held, press: &KeyPress, down| numbers(held, press, down, true, map.pane(false));
 		// macOS and the web report ⌥'s own flag after the change, Wayland
 		// before it.
 		assert!(numbers(false, &chord(option, alt), true));
@@ -3104,7 +3123,8 @@ mod tests {
 		let chord = KeyPress::new;
 		let cmd = mods(false, false, false, true);
 		let cmd_key = Key::Other(Code::MetaLeft);
-		let apple = |held, press: &KeyPress, down| numbers(held, press, down, true, Keyboard::Apple);
+		let mac = Keymap::on(Keyboard::Apple, &Default::default(), &Default::default()).0;
+		let apple = |held, press: &KeyPress, down| numbers(held, press, down, true, mac.pane(false));
 		// ⌘ alone, as hosts report its flag after or before the change.
 		assert!(apple(false, &chord(cmd_key, cmd), true));
 		assert!(apple(false, &chord(cmd_key, NONE), true));
@@ -3114,7 +3134,8 @@ mod tests {
 		assert!(!apple(true, &chord(Key::Other(Code::ShiftLeft), cmd), true), "⇧⌘ hides them");
 		// On a PC ⌘ chords are Ctrl+Shift: Ctrl alone is the program's.
 		let ctrl_shift = mods(true, false, false, true);
-		let pc = |held, press: &KeyPress, down| numbers(held, press, down, true, Keyboard::Linux);
+		let linux = Keymap::on(Keyboard::Linux, &Default::default(), &Default::default()).0;
+		let pc = |held, press: &KeyPress, down| numbers(held, press, down, true, linux.pane(false));
 		assert!(!pc(false, &chord(cmd_key, cmd), true), "Ctrl alone");
 		assert!(pc(false, &chord(Key::Other(Code::ShiftLeft), cmd), true), "then Shift");
 		assert!(
@@ -3125,7 +3146,7 @@ mod tests {
 		assert!(!pc(true, &chord(Key::Other(Code::ShiftLeft), ctrl_shift), false), "Shift up");
 		// ⌥ that types characters shows none; ⌘ still does.
 		let typing =
-			|held, press: &KeyPress, down| numbers(held, press, down, false, Keyboard::Apple);
+			|held, press: &KeyPress, down| numbers(held, press, down, false, mac.pane(false));
 		assert!(!typing(false, &chord(OPTION, NONE), true));
 		assert!(typing(false, &chord(cmd_key, NONE), true));
 	}

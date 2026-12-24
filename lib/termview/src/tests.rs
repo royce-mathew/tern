@@ -851,7 +851,7 @@ fn web_control_chords_reach_the_program() {
 	let screen = stencil_term::Screen::new(80, 24);
 	let inbox = stencil_term::Inbox::new();
 	let term = Rc::new(RefCell::new(Terminal::remote(screen, Recorder(sent.clone()), &inbox)));
-	let handle = GridHandle::mount(&mut doc, body, term);
+	let handle = GridHandle::mount(&mut doc, body, term.clone());
 	handle.with_grid(&mut doc, |grid, doc| {
 		grid.set_options(doc, Options { keyboard: Keyboard::Web, ..Options::default() });
 	});
@@ -859,13 +859,26 @@ fn web_control_chords_reach_the_program() {
 	doc.focus(input);
 	let ctrl = Held { ctrl: true, ..Held::default() };
 	let mods = ctrl.modifiers(stencil_kit::shortcut_keymap());
-	for c in 'a'..='z' {
-		let key = Key::Char(c);
+	let mut press = |key: Key| {
 		let (code, unshifted) = key.us_physical();
 		let physical = Physical { code, unshifted };
 		assert!(doc.handle_input(InputEvent::KeyDown { key, mods, repeat: false, physical }));
+	};
+	for c in 'a'..='z' {
+		press(Key::Char(c));
 	}
 	assert_eq!(sent.lock().as_slice(), (1..=26).collect::<Vec<u8>>());
+	let mut edit = || {
+		sent.lock().clear();
+		for key in [Key::Left, Key::Right, Key::Backspace, Key::Delete] {
+			press(key);
+		}
+	};
+	edit();
+	assert_eq!(sent.lock().as_slice(), b"\x1b[1;5D\x1b[1;5C\x08\x1b[3;5~");
+	term.borrow_mut().screen_mut().feed(b"\x1b[>1u");
+	edit();
+	assert_eq!(sent.lock().as_slice(), b"\x1b[1;5D\x1b[1;5C\x1b[127;5u\x1b[3;5~");
 }
 
 #[test]

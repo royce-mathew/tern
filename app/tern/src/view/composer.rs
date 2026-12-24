@@ -321,7 +321,7 @@ impl Keys {
 	pub(super) fn takes(&self, press: &KeyPress) -> bool {
 		((press_command(self.keyboard, press).is_some_and(|c| self.takes.contains(&c))
 			|| (apple_paste(self.keyboard, press) && self.pastes))
-			&& !super::keys::unbound(press))
+			&& !super::keys::replaces_edit(press))
 			|| (self.sleeps && is_return(press))
 	}
 
@@ -377,7 +377,7 @@ fn focused_view(app: &Tern) -> Option<&tern_surface::View> {
 /// Runs `press` in the focused composer; false when it is not the
 /// composer's.
 pub fn key(app: &mut Tern, press: &KeyPress) -> bool {
-	if super::keys::unbound(press) {
+	if super::keys::replaces_edit(press) {
 		return false;
 	}
 	if let Some(taken) = sleeping_return(app, press) {

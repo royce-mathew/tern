@@ -192,6 +192,12 @@ pub enum Binding {
 	One(String),
 	/// Actions in priority order.
 	Many(Vec<String>),
+	/// Remove only these actions from the inherited bindings, keeping
+	/// the other actions even when they differ between focus contexts.
+	Remove {
+		/// Action names to subtract from this shortcut's defaults.
+		remove: Vec<String>,
+	},
 }
 
 impl Binding {
@@ -200,6 +206,7 @@ impl Binding {
 		match self {
 			Self::One(name) => std::slice::from_ref(name),
 			Self::Many(names) => names,
+			Self::Remove { .. } => &[],
 		}
 	}
 }
