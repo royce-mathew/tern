@@ -142,7 +142,7 @@ use stencil_i18n::tr;
 use stencil_kit::Kbds;
 use stencil_macros::keymap;
 use stencil_termview::Keyboard;
-use stencil_ui::{EditCommand, Key, KeyPress, Modifiers, Physical, Shortcut, ShortcutError};
+use stencil_ui::{EditCommand, Key, Modifiers, Physical, Shortcut, ShortcutError};
 
 pub use self::{
 	board::Chord as BoardChord, canvas::Chord as CanvasChord, disasm::Chord as DisasmChord,
@@ -995,25 +995,64 @@ enum Under {
 	EditorKept,
 }
 
+/// PC browsers share the window's bindings, but a focused grid uses the
+/// desktop PC defaults instead of the window's. Only single-chord defaults
+/// differ: sequences, including modifier taps, stay in the window keymap.
+#[derive(Debug)]
+pub(super) struct WebGrid {
+	defaults:  Layer,
+	index:     HashMap<Shortcut, usize>,
+	overrides: HashSet<Shortcut>,
+}
+
+impl WebGrid {
+	fn new(prefix: &Shortcut) -> Self {
+		let defaults = layer(DEFAULTS.iter().filter_map(|(row, action)| {
+			if matches!(
+				action,
+				Action::Browser(_) | Action::Code(_) | Action::Markdown(_) | Action::Git(_)
+			) {
+				return None;
+			}
+			let keys = default_keys(Keyboard::Linux, row, prefix, Scope::Tern)?;
+			(keys.len() == 1).then(|| (keys, action.clone()))
+		}));
+		let index = defaults
+			.iter()
+			.enumerate()
+			.map(|(i, (keys, _))| (keys[0].clone(), i))
+			.collect();
+		Self { defaults, index, overrides: HashSet::new() }
+	}
+
+	pub(super) fn get(&self, chord: &Shortcut) -> &[Action] {
+		self.index.get(chord).map_or(&[], |&i| &self.defaults[i].1)
+	}
+
+	pub(super) fn overridden(&self, chord: &Shortcut) -> bool {
+		self.overrides.contains(chord)
+	}
+}
+
 /// Every binding: keys with their actions in priority order.
 #[derive(Debug, Default)]
 pub struct Keymap {
 	/// The keyboard its keys are read on ([`Settings::keyboard`]).
-	keyboard:      Keyboard,
-	/// Ctrl chords supplied by a preset, plugin or user, not Tern's defaults.
-	web_overrides: HashSet<Shortcut>,
+	keyboard:            Keyboard,
+	/// The alternate default chords on a PC browser's terminal controls.
+	pub(super) web_grid: Option<Box<WebGrid>>,
 	/// Bound keys in display order: the user's first, then the preset's,
 	/// then the defaults'.
-	binds:         Layer,
+	binds:               Layer,
 	/// Index into `binds` by keys.
-	index:         HashMap<Vec<Shortcut>, usize>,
+	index:               HashMap<Vec<Shortcut>, usize>,
 	/// Every bound sequence's chords before its last: keys that wait for
 	/// the next.
-	prefixes:      HashSet<Vec<Shortcut>>,
+	prefixes:            HashSet<Vec<Shortcut>>,
 	/// The chords the user gave plugin commands of a built-in block.
-	recorded:      Vec<(Shortcut, Action)>,
+	recorded:            Vec<(Shortcut, Action)>,
 	/// The plugin commands of a built-in block ([`native_scope`]), by name.
-	native:        HashSet<String>,
+	native:              HashSet<String>,
 }
 
 impl Keymap {
@@ -1037,11 +1076,29 @@ impl Keymap {
 		Self::layered(keyboard, settings, plugin, &settings.keybinds)
 	}
 
-	/// Only the window defaults yield to the program. A binding on the
-	/// physical key or a sequence prefix counts as an override too.
-	pub(super) fn sends_ctrl(&self, press: &KeyPress) -> bool {
-		self.keyboard.web_ctrl_letter(press)
-			&& !Shortcut::pressed(press).any(|c| self.web_overrides.contains(&c))
+	/// The grid's first shortcut, keeping preset, plugin and user keys
+	/// ahead of defaults in the same order as dispatch.
+	pub(super) fn grid_caps(&self, action: &Action) -> Option<Vec<Cow<'static, str>>> {
+		let grid = self.web_grid.as_ref()?;
+		let bound = self.keys(action).find(|keys| grid.overridden(&keys[0]));
+		let keys = bound.or_else(|| {
+			grid.defaults.iter().find_map(|(keys, actions)| {
+				(actions.contains(action)
+					&& super::keys::grid_override(grid, &super::keys::binding_press(&keys[0])).is_none())
+				.then_some(keys.as_slice())
+			})
+		});
+		Some(keys.map_or_default(caps))
+	}
+
+	/// Include both sets of defaults before dispatch: a tray can hand
+	/// focus to its grid during the very key event being resolved.
+	pub(super) fn actions(&self) -> impl Iterator<Item = &Action> {
+		self
+			.binds
+			.iter()
+			.chain(self.web_grid.iter().flat_map(|grid| &grid.defaults))
+			.flat_map(|(_, actions)| actions)
 	}
 
 	fn layered(
@@ -1191,6 +1248,9 @@ impl Keymap {
 			actions.sort_by_key(|a| !matches!(a, Action::Board(_) | Action::Canvas(_)));
 		}
 		map.over(rows, Under::Dropped);
+		if keyboard == Keyboard::Web && names_keys(keyboard) {
+			map.web_grid = Some(Box::new(WebGrid::new(&prefix)));
+		}
 		for table in presets::tables(settings.keymap) {
 			let rows = table.iter().flat_map(|&(keys, name)| {
 				let Some(keys) = default_keys(keyboard, keys, &prefix, Scope::Tern) else {
@@ -1222,13 +1282,15 @@ impl Keymap {
 		if layer.is_empty() {
 			return;
 		}
-		if self.keyboard == Keyboard::Web && !self.binds.is_empty() {
-			self
-				.web_overrides
-				.extend(layer.iter().filter_map(|(keys, _)| {
-					let chord = keys.first()?;
-					let m = chord.mods;
-					(m.primary && !(m.shift || m.alt || m.secondary)).then(|| chord.clone())
+		// A block-scoped plugin never applies in a terminal. All other
+		// bindings, including unbinds and sequence prefixes, replace defaults.
+		if under != Under::Front
+			&& let Some(grid) = &mut self.web_grid
+		{
+			grid
+				.overrides
+				.extend(layer.iter().filter_map(|(keys, actions)| {
+					(keys.len() == 1 || !actions.is_empty()).then(|| keys[0].clone())
 				}));
 		}
 		if under == Under::Front {
@@ -2182,6 +2244,48 @@ fn essential(action: &Action) -> bool {
 /// [`essential`] actions: "Clear all shortcuts" in Settings › Keyboard.
 pub fn clear_all(settings: &mut Settings) {
 	let current = Keymap::new(settings, &plugin_binds()).0;
+	clear_bindings(settings, &current);
+}
+
+fn clear_bindings(settings: &mut Settings, current: &Keymap) {
+	if let Some(grid) = &current.web_grid {
+		// An unbind applies in both contexts. Keep essentials from either
+		// (Ctrl+Shift+P is Show commands in the window, Palette in the grid).
+		let defaults = grid
+			.defaults
+			.iter()
+			.filter(|(keys, _)| !grid.overridden(&keys[0]));
+		let cleared: HashSet<_> = current
+			.binds()
+			.iter()
+			.chain(defaults)
+			.filter(|(_, actions)| !actions.iter().all(essential))
+			.map(|(keys, _)| keys.as_slice())
+			.collect();
+		settings.keybinds.retain(|spelled, _| {
+			!keybind_keys(current.keyboard, spelled)
+				.is_ok_and(|keys| cleared.contains(keys.as_slice()))
+		});
+		for keys in cleared {
+			let mut kept: Vec<_> = current
+				.get(keys)
+				.iter()
+				.filter(|a| essential(a))
+				.cloned()
+				.collect();
+			if let [chord] = keys
+				&& !grid.overridden(chord)
+			{
+				for action in grid.get(chord).iter().filter(|a| essential(a)) {
+					if !kept.contains(action) {
+						kept.push(action.clone());
+					}
+				}
+			}
+			store_binding(settings, current.keyboard, keys, kept);
+		}
+		return;
+	}
 	for (keys, actions) in current.binds() {
 		if actions.iter().all(essential) {
 			continue;
@@ -2228,6 +2332,10 @@ fn rebind(settings: &mut Settings, keys: &[Shortcut], actions: Vec<Action>) {
 	if Keymap::new(settings, &plugin_binds()).0.get(keys) == actions.as_slice() {
 		return;
 	}
+	store_binding(settings, host, keys, actions);
+}
+
+fn store_binding(settings: &mut Settings, host: Keyboard, keys: &[Shortcut], actions: Vec<Action>) {
 	let mut names: Vec<String> = actions.iter().map(ToString::to_string).collect();
 	let binding = match names.len() {
 		1 => Binding::One(names.remove(0)),
@@ -2641,6 +2749,12 @@ mod tests {
 			("cmd+d", one("split_right")),
 			("cmd+key_l", one("new_tab")),
 			("cmd+f", one("unbind")),
+			("cmd+shift+t", one("split_down")),
+			("cmd+shift+p", one("unbind")),
+			("cmd+shift+£", one("new_tab")),
+			("cmd+!", one("split_right")),
+			("cmd+shift+digit_2", one("split_down")),
+			("cmd+shift+@", one("unbind")),
 		]);
 		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
 		app.ui.set_viewport(1280.0, 800.0, 1.0);
@@ -2659,10 +2773,21 @@ mod tests {
 		assert_eq!(resolve("cmd+l"), Some(dispatch::Resolved::Run(Action::Run(Command::NewTab))));
 		assert_eq!(resolve("cmd+f"), None);
 		assert_eq!(resolve("cmd+t"), None);
-		assert_eq!(
-			resolve("cmd+shift+d"),
-			Some(dispatch::Resolved::Run(Action::Run(Command::SplitDown)))
-		);
+		let ran = |command| Some(dispatch::Resolved::Run(Action::Run(command)));
+		assert_eq!(resolve("cmd+shift+d"), ran(Command::SplitRight));
+		assert_eq!(resolve("cmd+shift+t"), ran(Command::SplitDown));
+		assert_eq!(resolve("cmd+shift+p"), None);
+		let symbol = |c, code| {
+			dispatch::resolve(&app, &KeyPress {
+				key:      Key::Char(c),
+				mods:     Modifiers { primary: true, shift: true, ..Modifiers::default() },
+				physical: Physical { code, unshifted: None },
+			})
+		};
+		assert_eq!(symbol('£', Code::Digit3), ran(Command::NewTab));
+		assert_eq!(symbol('!', Code::Digit1), ran(Command::SplitRight));
+		assert_eq!(symbol('@', Code::Digit2), ran(Command::SplitDown));
+		assert_eq!(symbol(':', Code::Semicolon), ran(Command::PipStashAll));
 		assert_eq!(Command::SplitRight.pane_title(true), Command::SplitRight.title());
 		assert!(web_down(&mut app, Key::Char('b'), Code::KeyB, true, false));
 		assert!(dispatch::sequence_under_way(&app.ui));
@@ -2779,6 +2904,16 @@ mod tests {
 			.copied()
 			.collect();
 		assert_eq!(bytes, b"\x03\x01\x04\x0c\x16");
+		sent.lock().clear();
+		assert!(!web_down(&mut app, Key::Char('V'), Code::KeyV, true, true));
+		assert!(!web_down(&mut app, Key::Other(Code::Insert), Code::Insert, false, true));
+		assert_eq!(app.input.paste, None);
+		assert!(
+			!sent
+				.lock()
+				.iter()
+				.any(|r| matches!(r, Request::Input { .. } | Request::Paste { .. }))
+		);
 
 		let pane = app.session.pane_mut(id).unwrap();
 		pane
@@ -2804,7 +2939,7 @@ mod tests {
 	}
 
 	#[test]
-	fn web_terminal_hides_displaced_shortcuts_only_on_terminal_controls() {
+	fn web_terminal_uses_desktop_shortcuts_and_shows_them_only_on_terminal_controls() {
 		if !names_keys(Keyboard::Web) {
 			return;
 		}
@@ -2823,13 +2958,58 @@ mod tests {
 				.find_map(|&child| split_title(ui, child))
 		}
 		assert_eq!(
-			split_title(&app.ui, app.ui.body()).as_deref(),
-			Some(Command::SplitRight.label().as_ref())
+			split_title(&app.ui, app.ui.body()),
+			Some(format!("{}  Ctrl+Shift+Enter", Command::SplitRight.label()))
 		);
 		assert_eq!(Command::SplitRight.shortcut(), "Ctrl+D");
-		assert!(Command::Paste.grid_takes_shortcut());
-		assert!(Command::Find.grid_takes_shortcut());
-		assert!(!Command::SplitDown.grid_takes_shortcut());
+		assert_eq!(Command::Paste.pane_shortcut(true), "Ctrl+Shift+V");
+		assert_eq!(Command::Find.pane_shortcut(true), "Ctrl+Shift+F");
+		assert_eq!(Command::SplitDown.pane_shortcut(true), "Ctrl+Shift+O");
+		let input = app
+			.stage
+			.grid(&app.ui, app.session.focus_id().unwrap())
+			.unwrap()
+			.input();
+		crate::view::find::open(&mut app);
+		let split = dispatch::binding_press(&keys("cmd+shift+d")[0]);
+		assert_eq!(
+			dispatch::resolve(&app, &split),
+			Some(dispatch::Resolved::Run(Action::Run(Command::SplitDown)))
+		);
+		// A tray hands focus to the grid inside dispatch, before a new
+		// publication.
+		dispatch::publish(&mut app);
+		app.ui.focus(input);
+		assert!(dispatch::grid_keeps(&app.ui, input, &split));
+		let resolve = |s: &str| dispatch::resolve(&app, &dispatch::binding_press(&keys(s)[0]));
+		for (key, command) in [
+			("cmd+shift+d", Command::SplitRight),
+			("cmd+shift+enter", Command::SplitRight),
+			("cmd+shift+o", Command::SplitDown),
+			("cmd+shift+t", Command::NewTab),
+			("cmd+shift+c", Command::Copy),
+			("cmd+shift+v", Command::Paste),
+			("cmd+shift+f", Command::Find),
+			("cmd+shift+w", Command::ClosePane),
+		] {
+			assert_eq!(resolve(key), Some(dispatch::Resolved::Run(Action::Run(command))), "{key}");
+		}
+		assert_eq!(resolve("cmd+shift+p"), Some(dispatch::Resolved::Run(Action::Palette)));
+		assert_eq!(resolve("cmd+d"), None);
+		assert_eq!(resolve("cmd+t"), None);
+		let mut settings = Settings::default();
+		clear_bindings(&mut settings, &current());
+		let (map, errors) = Keymap::on(Keyboard::Web, &settings, &PluginKeys::default());
+		assert!(errors.is_empty(), "{errors:?}");
+		CURRENT.set(Rc::new(map));
+		assert_eq!(resolve("cmd+shift+p"), Some(dispatch::Resolved::Run(Action::Palette)));
+		assert_eq!(
+			resolve("cmd+shift+v"),
+			Some(dispatch::Resolved::Run(Action::Run(Command::Paste)))
+		);
+		assert_eq!(resolve("cmd+shift+d"), None);
+		assert_eq!(resolve("cmd+shift+enter"), None);
+		assert_eq!(resolve("cmd+shift+o"), None);
 		CURRENT.set(previous);
 	}
 

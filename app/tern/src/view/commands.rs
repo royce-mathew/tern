@@ -1616,36 +1616,25 @@ impl Command {
 		})
 	}
 
-	/// A terminal control must not suggest a window shortcut that sends
-	/// a control byte instead. Copy still works on a selection.
-	pub(super) fn grid_takes_shortcut(self) -> bool {
-		if self == Self::Copy || keymap::keyboard() != stencil_termview::Keyboard::Web {
-			return false;
+	/// Terminal controls show the same defaults as a focused grid.
+	pub(super) fn pane_keys(self, terminal: bool) -> Vec<Cow<'static, str>> {
+		if terminal && let Some(keys) = keymap::current().grid_caps(&keymap::Action::Run(self)) {
+			return keys;
 		}
-		let map = keymap::current();
-		let action = keymap::Action::Run(self);
-		let mut keys = map.keys(&action);
-		match keys.next() {
-			Some([chord]) => map.sends_ctrl(&super::keys::binding_press(chord)),
-			Some(_) => false,
-			None => self
-				.native()
-				.is_some_and(|chord| map.sends_ctrl(&super::keys::binding_press(&chord))),
-		}
+		self.keys()
 	}
 
-	/// A block's tooltip, without a shortcut taken by its program.
-	pub(super) fn pane_title(self, terminal: bool) -> String {
-		if terminal && self.grid_takes_shortcut() {
-			self.label().into_owned()
-		} else {
-			self.title()
-		}
+	pub(super) fn pane_shortcut(self, terminal: bool) -> String {
+		keymap::label(&self.pane_keys(terminal))
 	}
 
 	/// Tooltip: the label and its shortcut (`Split right  ⌘D`).
 	pub fn title(self) -> String {
-		let keys = self.shortcut();
+		self.pane_title(false)
+	}
+
+	pub(super) fn pane_title(self, terminal: bool) -> String {
+		let keys = self.pane_shortcut(terminal);
 		if keys.is_empty() {
 			self.label().into_owned()
 		} else {

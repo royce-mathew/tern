@@ -423,19 +423,14 @@ pub const fn editing(app: &Tern) -> bool {
 
 /// A menu item running `command`, with its icon and shortcut.
 pub(super) fn item(command: Command) -> MenuItem {
-	MenuItem::new(command.label())
-		.lead(command.icon())
-		.sub(keycaps(command))
-		.on_click(move |doc: &mut Document| super::defer(doc, move |app| command.run(app)))
+	pane_item(command, false)
 }
 
-/// A terminal menu must not advertise a shortcut sent to the program.
-fn terminal_item(command: Command) -> MenuItem {
-	if command.grid_takes_shortcut() {
-		item(command).sub(String::new())
-	} else {
-		item(command)
-	}
+fn pane_item(command: Command, terminal: bool) -> MenuItem {
+	MenuItem::new(command.label())
+		.lead(command.icon())
+		.sub(chord_fragment(command.pane_keys(terminal)))
+		.on_click(move |doc: &mut Document| super::defer(doc, move |app| command.run(app)))
 }
 
 /// `command`'s chord for a menu row's trailing slot: the palette's keycaps
@@ -720,7 +715,7 @@ fn open_pane_menu(
 		items.extend(link_items(app, id, url, hyperlink, target));
 	}
 	if selected {
-		items.push(item(Command::Copy));
+		items.push(pane_item(Command::Copy, shell));
 		// Copy gives the text as drawn; a selection in Markdown can copy
 		// its source instead.
 		let source = stencil_ui::input::selection_source(&app.ui);
@@ -793,18 +788,14 @@ fn open_pane_menu(
 		}
 	}
 	if shell {
-		items.push(if chat {
-			item(Command::Paste)
-		} else {
-			terminal_item(Command::Paste)
-		});
+		items.push(pane_item(Command::Paste, true));
 		if !chat {
-			items.push(terminal_item(Command::SelectAll));
+			items.push(pane_item(Command::SelectAll, true));
 		}
 		// An omp chat: a link back to it (the press focused the pane).
 		#[cfg(desktop)]
 		if super::session_link::shows(app, id) {
-			items.push(item(Command::CopySessionLink));
+			items.push(pane_item(Command::CopySessionLink, true));
 		}
 		// Its id for `tern capture`/`process`/`wait` (the press focused the
 		// pane).
@@ -818,7 +809,9 @@ fn open_pane_menu(
 	let mut tools = Vec::new();
 	if shell {
 		if !chat {
-			tools.extend([Command::Find, Command::OpenScrollback, Command::Clear].map(terminal_item));
+			tools.extend(
+				[Command::Find, Command::OpenScrollback, Command::Clear].map(|c| pane_item(c, true)),
+			);
 		}
 		if super::record::offered(app, id) {
 			let (label, icon) = if super::record::recording(&app.session, id).is_some() {
@@ -855,12 +848,7 @@ fn open_pane_menu(
 		items.extend(tools);
 		items.push(MenuItem::separator());
 	}
-	let close = close_item();
-	items.push(if shell && Command::ClosePane.grid_takes_shortcut() {
-		close.sub(String::new())
-	} else {
-		close
-	});
+	items.push(pane_short(Command::ClosePane, stencil_i18n::tr!("core.menus.close"), shell));
 	let menu = open(app, x, y, invoker, items);
 	at_pointer(app, menu, invoker);
 	if let Some(root) = copy_target {
@@ -879,11 +867,12 @@ pub(super) fn layout_items(app: &Tern) -> Vec<MenuItem> {
 	let terminal = app.session.focused().is_some_and(|p| p.body.is_program());
 	let mut items = vec![split_row(terminal)];
 	if multi {
-		items.push(item(Command::Pip));
+		items.push(pane_item(Command::Pip, terminal));
 		let zoom = if tab.is_some_and(|t| t.zoomed) {
-			short(Command::Zoom, stencil_i18n::tr!("core.menus.restore")).lead(Icon::Shrink)
+			pane_short(Command::Zoom, stencil_i18n::tr!("core.menus.restore"), terminal)
+				.lead(Icon::Shrink)
 		} else {
-			short(Command::Zoom, stencil_i18n::tr!("core.menus.zoom"))
+			pane_short(Command::Zoom, stencil_i18n::tr!("core.menus.zoom"), terminal)
 		};
 		items.push(zoom);
 	}
@@ -894,13 +883,13 @@ pub(super) fn layout_items(app: &Tern) -> Vec<MenuItem> {
 	]
 	.into_iter()
 	.filter(|(command, _)| command.available(app))
-	.map(|(command, label)| short(command, label))
+	.map(|(command, label)| pane_short(command, label, terminal))
 	.collect();
 	if !moves.is_empty() {
 		items.push(move_submenu(moves));
 	}
 	if Command::ParkPane.available(app) {
-		let park = short(Command::ParkPane, stencil_i18n::tr!("core.menus.park"));
+		let park = pane_short(Command::ParkPane, stencil_i18n::tr!("core.menus.park"), terminal);
 		// Notebooks and SQL editors keep its chord: no hint there.
 		items.push(if keys::runs(app, Command::ParkPane) {
 			park
@@ -919,7 +908,11 @@ pub(super) fn close_item() -> MenuItem {
 /// [`item`] under the menu's own `label`, for a menu whose target names
 /// itself: a block's Zoom, not the palette's Zoom block.
 pub(super) fn short(command: Command, label: Cow<'static, str>) -> MenuItem {
-	let mut row = item(command);
+	pane_short(command, label, false)
+}
+
+fn pane_short(command: Command, label: Cow<'static, str>, terminal: bool) -> MenuItem {
+	let mut row = pane_item(command, terminal);
 	row.label = label.into_owned();
 	row
 }

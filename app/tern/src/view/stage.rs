@@ -4257,15 +4257,21 @@ struct HeaderMemo;
 fn zoom_title(head: &Head<'_>) -> String {
 	match head.float {
 		Some(true) => {
-			tr!("stage.stage.restore_picture_in_picture", keys = Command::Zoom.shortcut().as_str())
+			tr!(
+				"stage.stage.restore_picture_in_picture",
+				keys = Command::Zoom.pane_shortcut(head.terminal).as_str()
+			)
 		},
 		Some(false) => {
-			tr!("stage.stage.expand_picture_in_picture", keys = Command::Zoom.shortcut().as_str())
+			tr!(
+				"stage.stage.expand_picture_in_picture",
+				keys = Command::Zoom.pane_shortcut(head.terminal).as_str()
+			)
 		},
 		None if head.zoomed => {
-			tr!("stage.stage.restore_pane", keys = Command::Zoom.shortcut().as_str())
+			tr!("stage.stage.restore_pane", keys = Command::Zoom.pane_shortcut(head.terminal).as_str())
 		},
-		None => Command::Zoom.title(),
+		None => Command::Zoom.pane_title(head.terminal),
 	}
 }
 
@@ -4343,14 +4349,14 @@ fn patch_header(ui: &mut Document, bar: NodeId, id: u64, head: &Head<'_>) -> Nod
 				title={Command::SplitRight.pane_title(head.terminal)} aria-label={tr!("stage.stage.split_right")}
 				on:pointerdown={|_, ev| ev.stop()}
 				on:click={HeaderAction::Run(Command::SplitRight)}><i:split/></button>
-			<button class="icon-btn tn-hb tn-split" memo={(locale, bindings.clone())}
-				title={Command::SplitDown.title()} aria-label={tr!("stage.stage.split_down")}
+			<button class="icon-btn tn-hb tn-split" memo={(locale, bindings.clone(), head.terminal)}
+				title={Command::SplitDown.pane_title(head.terminal)} aria-label={tr!("stage.stage.split_down")}
 				on:pointerdown={|_, ev| ev.stop()}
 				on:click={HeaderAction::Run(Command::SplitDown)}><i:split-down/></button>
-			<button class="icon-btn tn-hb tn-pipb" memo={(locale, bindings.clone(), floating)}
+			<button class="icon-btn tn-hb tn-pipb" memo={(locale, bindings.clone(), floating, head.terminal)}
 				title={if floating {
-					tr!("stage.stage.return_to_split", pip = Command::Pip.shortcut().as_str())
-				} else { Command::Pip.title() }}
+					tr!("stage.stage.return_to_split", pip = Command::Pip.pane_shortcut(head.terminal).as_str())
+				} else { Command::Pip.pane_title(head.terminal) }}
 				aria-label={if floating {
 					tr!("stage.stage.return_to_split_2")
 				} else { tr!("stage.stage.picture_in_picture") }}
@@ -4359,7 +4365,7 @@ fn patch_header(ui: &mut Document, bar: NodeId, id: u64, head: &Head<'_>) -> Nod
 				<i:{if floating { Icon::PipExit } else { Icon::Pip }}/>
 			</button>
 			<button class="icon-btn tn-hb tn-zoomb" class:on={restore}
-				memo={(locale, bindings.clone(), floating, restore)}
+				memo={(locale, bindings.clone(), floating, restore, head.terminal)}
 				title={zoom_title(head)} aria-label={match head.float {
 					Some(true) => tr!("stage.stage.restore_picture_in_picture_2"),
 					Some(false) => tr!("stage.stage.expand_picture_in_picture_2"),

@@ -389,8 +389,18 @@ fn advance_in(
 			.focused()
 			.and_then(|n| doc.edit_context(n))
 			.is_some_and(|context| !context.read_only);
-	if keymap.sends_ctrl(press) && grid_focused(doc) {
-		return (None, Sequence::default());
+	if let Some(grid) = &keymap.web_grid
+		&& grid_focused(doc)
+	{
+		// Check every spelling before trying a physical default: a recorded
+		// £ or ! must win over Ctrl+Shift+Digit3 or Digit1.
+		if let Some(chord) = grid_override(grid, press) {
+			return first_of(keymap, [chord], here);
+		}
+		let action = chords(press)
+			.chain(web_base(press))
+			.find_map(|chord| grid.get(&chord).iter().find(|a| here(a)));
+		return (action.cloned().map(Resolved::Run), Sequence::default());
 	}
 	first(keymap, press, |action| here(action) && !(typing && keymap.native_action(action)))
 }
@@ -463,6 +473,26 @@ fn chords(press: &KeyPress) -> impl Iterator<Item = Shortcut> {
 	Shortcut::pressed(press).chain(typed)
 }
 
+/// A browser may omit the unshifted character. Recover it only when
+/// the typed symbol and the physical position agree (e.g. ⇧; typing :).
+fn web_base(press: &KeyPress) -> Option<Shortcut> {
+	let Key::Char(c) = press.key else { return None };
+	if !press.mods.shift || press.physical.unshifted.is_some() || !c.is_ascii_punctuation() {
+		return None;
+	}
+	let (code, base) = Code::us_key(c)?;
+	(code == press.physical.code && base != c).then_some(Shortcut {
+		key:  Key::Char(base),
+		mods: Modifiers { alt_right: false, ..press.mods },
+	})
+}
+
+pub(super) fn grid_override(grid: &keymap::WebGrid, press: &KeyPress) -> Option<Shortcut> {
+	chords(press)
+		.chain(web_base(press))
+		.find(|c| grid.overridden(c))
+}
+
 /// Whether `press` is a chord the keymap unbinds on purpose
 /// ([`Keymap::unbinds`]): it goes to the program, past the composer's own
 /// editing keys (`"ctrl+v": []` hands Ctrl+V to omp's own paste).
@@ -484,7 +514,15 @@ fn first(
 	press: &KeyPress,
 	here: impl Fn(&Action) -> bool,
 ) -> (Option<Resolved>, Sequence) {
-	for chord in chords(press) {
+	first_of(keymap, chords(press), here)
+}
+
+fn first_of(
+	keymap: &Keymap,
+	candidates: impl IntoIterator<Item = Shortcut>,
+	here: impl Fn(&Action) -> bool,
+) -> (Option<Resolved>, Sequence) {
+	for chord in candidates {
 		let keys = [chord];
 		if let Some(action) = keymap.get(&keys).iter().find(|a| here(a)) {
 			return (Some(Resolved::Run(action.clone())), Sequence::default());
@@ -1207,9 +1245,16 @@ impl KeyContext {
 	/// Plain Ctrl+V is literal at the shell, but a chat accepting paste
 	/// needs the browser's paste event, not the cached clipboard.
 	fn chat_paste(&self, press: &KeyPress) -> bool {
-		matches!(press.latin_key(), Key::Char('v' | 'V'))
-			&& self.keymap.sends_ctrl(press)
+		let m = press.mods;
+		m.primary
+			&& !(m.shift || m.secondary || m.alt)
+			&& matches!(press.latin_key(), Key::Char('v' | 'V'))
 			&& self.composer.accepts_paste()
+			&& self
+				.keymap
+				.web_grid
+				.as_ref()
+				.is_some_and(|grid| grid_override(grid, press).is_none())
 	}
 
 	/// Whether `press` is the transcript's copy ([`super::transcript::takes`]).
@@ -1266,9 +1311,7 @@ pub(super) fn publish(app: &mut Tern) {
 	let mut applies = stencil_hash::HashSet::with_capacity_and_hasher(before, Default::default());
 	applies.extend(
 		keymap
-			.binds()
-			.iter()
-			.flat_map(|(_, actions)| actions)
+			.actions()
 			.filter(|action| applies_at(app, &here, action))
 			.map(address),
 	);
@@ -1693,15 +1736,22 @@ fn close_find(app: &mut Tern) -> bool {
 	open
 }
 
-/// A sequence or an explicit binding can also assign Paste to Ctrl+V.
+/// Let the browser supply fresh clipboard data only for paste chords
+/// that actually resolve to Paste, including the last key of a sequence.
 fn browser_paste(doc: &Document, press: &KeyPress) -> bool {
-	if !matches!(press.latin_key(), Key::Char('v' | 'V')) || !grid_focused(doc) {
+	let m = press.mods;
+	if m.alt || m.secondary || !(m.primary || m.shift) {
 		return false;
+	}
+	match press.latin_key() {
+		Key::Char('v' | 'V') if m.primary => {},
+		Key::Other(Code::Insert) if m.shift && !m.primary => {},
+		_ => return false,
 	}
 	let Some(ctx) = KeyContext::current(doc) else {
 		return false;
 	};
-	if !keymap::keyboard().web_ctrl_letter(press) {
+	if ctx.keymap.web_grid.is_none() || !grid_focused(doc) {
 		return false;
 	}
 	match ctx.resolve(doc, press) {

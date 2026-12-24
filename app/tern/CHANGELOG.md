@@ -15,7 +15,7 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
-- In Windows and Linux browsers, plain Ctrl letters reach the focused terminal program instead of running Tern’s default shortcuts. Ctrl+C still copies selected text
+- In Windows and Linux browsers, focused terminals use desktop PC shortcuts. Ctrl+D reaches the shell, Ctrl+Shift+D splits right, and Ctrl+C copies selected text or interrupts when nothing is selected
 
 ## 1.0.3
 
