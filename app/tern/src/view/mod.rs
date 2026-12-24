@@ -1245,6 +1245,7 @@ impl Tern {
 		policy.plain_links = self.session.settings.link_click == LinkClick::Click;
 		policy.touch_select = phone::client(self);
 		policy.custom_paste = true;
+		policy.host_clipboard_keys = keymap::current().web_grid.is_some();
 		self.ui.provide(root, policy);
 		true
 	}

@@ -457,6 +457,13 @@ fn gesture(shared: &Shared, event: &web_sys::Event, phase: ScrollPhase) {
 #[derive(Default)]
 pub(super) struct TextKeys(Vec<String>);
 
+#[derive(Debug, PartialEq, Eq)]
+enum KeyRelease {
+	Text,
+	App,
+	WithAltGr,
+}
+
 impl TextKeys {
 	/// Repeats may start typing after a modifier change, but never take
 	/// ownership of a release the app is expecting.
@@ -471,25 +478,31 @@ impl TextKeys {
 		text
 	}
 
-	/// Whether the browser owns this release, regardless of current modifiers.
-	fn release(&mut self, code: &str) -> bool {
-		let Some(index) = self.0.iter().position(|held| held == code) else {
-			return false;
-		};
-		self.0.swap_remove(index);
-		true
+	/// The initial press owns the release, regardless of current modifiers.
+	fn release(&mut self, code: &str) -> KeyRelease {
+		if let Some(index) = self.0.iter().position(|held| held == code) {
+			self.0.swap_remove(index);
+			return KeyRelease::Text;
+		}
+		// Windows Firefox wraps AltGr in a ControlLeft down/up pair. At
+		// ControlLeft up, AltRight is still down but altKey is false. Keep
+		// the release paired with the app's press, not a lone Ctrl tap.
+		if code == "ControlLeft" && self.0.iter().any(|held| held == "AltRight") {
+			return KeyRelease::WithAltGr;
+		}
+		KeyRelease::App
 	}
+}
+
+fn ime_key(event: &KeyboardEvent) -> bool {
+	event.is_composing() || event.key_code() == IME_KEY_CODE
 }
 
 /// Text input delivers IME and `AltGr` characters through `input`. Do not
 /// dispatch the same press as a shortcut. Raw keyboard views have no caret.
-fn text_key(shared: &Shared, event: &KeyboardEvent, down: bool) -> bool {
-	let ime = event.is_composing() || event.key_code() == IME_KEY_CODE;
+fn text_key(shared: &Shared, event: &KeyboardEvent) -> bool {
 	let mut keys = shared.text_keys.borrow_mut();
-	if !down {
-		return (!keys.0.is_empty() && keys.release(&event.code())) || ime;
-	}
-	let text = ime
+	let text = ime_key(event)
 		|| (shared.caret.get().is_some()
 			&& shared.keymap == crate::Keymap::Pc
 			&& input::alt_graph_text(event));
@@ -502,7 +515,7 @@ fn text_key(shared: &Shared, event: &KeyboardEvent, down: bool) -> bool {
 /// everything else unconsumed falls through to the browser.
 fn key_down(shared: &Shared, event: &web_sys::Event) {
 	let event: &KeyboardEvent = event.unchecked_ref();
-	if text_key(shared, event, true) {
+	if text_key(shared, event) {
 		return;
 	}
 	let key = input::key(event, shared.keymap);
@@ -607,16 +620,26 @@ fn browser_clipboard_key(command: &Command, key: Key, mods: Modifiers) -> bool {
 /// Key-up: [`Event::Key`] with `down: false`.
 fn key_up(shared: &Shared, event: &web_sys::Event) {
 	let event: &KeyboardEvent = event.unchecked_ref();
-	if text_key(shared, event, false) {
+	let release = {
+		let mut keys = shared.text_keys.borrow_mut();
+		if keys.0.is_empty() {
+			KeyRelease::App
+		} else {
+			keys.release(&event.code())
+		}
+	};
+	if release == KeyRelease::Text || ime_key(event) {
 		return;
 	}
 	let key = input::key(event, shared.keymap);
+	let mut held = input::held_of_key(event);
+	held.alt |= release == KeyRelease::WithAltGr;
 	let translated = Event::Key {
 		key,
 		code: input::code(event, shared.keymap),
 		unshifted: input::unshifted(event),
 		chars: input::characters(event, key),
-		mods: input::held_of_key(event).modifiers(shared.keymap),
+		mods: held.modifiers(shared.keymap),
 		repeat: false,
 		down: false,
 	};
@@ -809,18 +832,36 @@ fn reduce_motion_change(shared: &Shared, event: &web_sys::Event) {
 
 #[cfg(test)]
 mod tests {
-	use super::TextKeys;
+	use super::{KeyRelease, TextKeys};
+
+	#[test]
+	fn windows_firefox_alt_graph_is_not_a_double_ctrl_tap() {
+		let mut keys = TextKeys::default();
+		for _ in 0..2 {
+			assert!(!keys.press("ControlLeft".into(), false, false));
+			assert!(keys.press("AltRight".into(), false, true));
+			assert!(keys.press("KeyQ".into(), false, true));
+			assert_eq!(keys.release("KeyQ"), KeyRelease::Text);
+			assert_eq!(keys.release("ControlLeft"), KeyRelease::WithAltGr);
+			assert_eq!(keys.release("AltRight"), KeyRelease::Text);
+		}
+		// A real double Ctrl tap immediately afterwards still reaches the app.
+		for _ in 0..2 {
+			assert!(!keys.press("ControlLeft".into(), false, false));
+			assert_eq!(keys.release("ControlLeft"), KeyRelease::App);
+		}
+	}
 
 	#[test]
 	fn releasing_alt_graph_first_keeps_repeats_and_release_with_text() {
 		let mut keys = TextKeys::default();
 		assert!(keys.press("AltRight".into(), false, true));
 		assert!(keys.press("KeyQ".into(), false, true));
-		assert!(keys.release("AltRight"));
+		assert_eq!(keys.release("AltRight"), KeyRelease::Text);
 		assert!(keys.press("KeyQ".into(), true, false));
-		assert!(keys.release("KeyQ"));
+		assert_eq!(keys.release("KeyQ"), KeyRelease::Text);
 		assert!(!keys.press("KeyQ".into(), false, false));
-		assert!(!keys.release("KeyQ"));
+		assert_eq!(keys.release("KeyQ"), KeyRelease::App);
 	}
 
 	#[test]
@@ -829,7 +870,7 @@ mod tests {
 		assert!(!keys.press("Space".into(), false, false));
 		assert!(keys.press("AltRight".into(), false, true));
 		assert!(keys.press("Space".into(), true, true));
-		assert!(!keys.release("Space"));
-		assert!(keys.release("AltRight"));
+		assert_eq!(keys.release("Space"), KeyRelease::App);
+		assert_eq!(keys.release("AltRight"), KeyRelease::Text);
 	}
 }

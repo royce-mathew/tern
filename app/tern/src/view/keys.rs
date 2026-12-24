@@ -394,7 +394,7 @@ fn advance_in(
 	})
 }
 
-fn grid_focused(doc: &Document) -> bool {
+pub(super) fn grid_focused(doc: &Document) -> bool {
 	doc.focused().is_some_and(|n| doc.has_class(n, "tv-input"))
 }
 
@@ -1195,6 +1195,8 @@ pub(super) struct KeyContext {
 	/// Ctrl+C copies text selected in the focused pane's grid
 	/// ([`super::transcript::takes`]).
 	copies:         bool,
+	/// The tray can return the keys to its grid during dispatch.
+	tray_copies:    bool,
 	/// A plain Escape closes a surface popover or a canvas glimpse
 	/// ([`closes_popover`]).
 	closes_popover: bool,
@@ -1277,9 +1279,9 @@ impl KeyContext {
 	}
 
 	/// Whether `press` is the transcript's copy ([`super::transcript::takes`]).
-	fn copies(&self, press: &KeyPress) -> bool {
+	fn copies(&self, doc: &Document, press: &KeyPress) -> bool {
 		let m = press.mods;
-		self.copies
+		(self.copies || (self.tray_copies && grid_focused(doc)))
 			&& m.primary
 			&& !(m.secondary || m.alt || m.shift)
 			&& matches!(press.latin_key(), Key::Char('c' | 'C'))
@@ -1362,19 +1364,20 @@ pub(super) fn publish(app: &mut Tern) {
 		panes.insert(id, PaneKeys { pages, hold });
 	}
 	let settings = &app.session.settings;
+	let tray = keymap.web_grid.is_some()
+		&& app.session.focus_id().is_some_and(|id| {
+			app.stage
+				.surfaces(id)
+				.is_some_and(|views| views.tray_focused(&app.ui))
+		});
 	let context = KeyContext {
 		applies,
 		option: settings.option_as_alt.alt(),
 		keyboard: settings.keyboard(),
 		media: media_focused(app),
 		composer: super::composer::Keys::of(app),
-		tray_pastes: keymap.web_grid.is_some()
-			&& app.session.focus_id().is_some_and(|id| {
-				app.stage
-					.surfaces(id)
-					.is_some_and(|views| views.tray_focused(&app.ui))
-					&& app.session.pane(id).is_some_and(super::surface::attaches)
-			}),
+		tray_pastes: tray && app.session.focused().is_some_and(super::surface::attaches),
+		tray_copies: tray && super::transcript::selected(app),
 		copies: super::transcript::takes(app, &ctrl_c),
 		closes_popover: closes_popover(app, &escape),
 		leaves_agent: super::surface::leaves_agent(app, &escape),
@@ -1437,7 +1440,7 @@ pub(crate) fn claims(doc: &Document, press: &KeyPress) -> bool {
 	match ctx.resolve(doc, press) {
 		Some(Resolved::Sequence(_)) => true,
 		resolved => {
-			ctx.copies(press)
+			ctx.copies(doc, press)
 				|| ctx.composer.takes(press)
 				|| match resolved {
 					Some(Resolved::Run(action)) if is_tern(&action) => true,
@@ -1460,27 +1463,10 @@ pub(super) fn grid_keeps(doc: &Document, _: NodeId, press: &KeyPress) -> bool {
 	};
 	let plain_escape = press.key == Key::Escape && press.mods == Modifiers::default();
 	ctx.web
-		|| ctx.copies(press)
+		|| ctx.copies(doc, press)
 		|| ctx.composer.takes(press)
 		|| (plain_escape && (doc.layer_owns_back() || ctx.closes_popover || ctx.leaves_agent))
 		|| is_kept(ctx.resolve(doc, press))
-}
-
-/// Whether the focused grid's text takes `press` ahead of the window's
-/// shortcuts: the transcript's copy, the composer's editing keys and the
-/// `edit.*` keybinds that apply to it. A chat tray hands the keyboard back
-/// to the composer for them ([`super::surface::tray_key`]).
-pub(crate) fn edits_grid(doc: &Document, press: &KeyPress) -> bool {
-	let Some(ctx) = KeyContext::current(doc) else {
-		return false;
-	};
-	ctx.copies(press)
-		|| ctx.composer.takes(press)
-		|| match ctx.resolve(doc, press) {
-			Some(Resolved::Run(Action::Edit(_))) => true,
-			Some(Resolved::Run(Action::Run(Command::Paste))) => ctx.tray_pastes,
-			_ => false,
-		}
 }
 
 /// Whether `press` is one of `action`'s keys wherever focus is, for views

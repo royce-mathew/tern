@@ -18,7 +18,9 @@ use stencil_term::{
 	CellSize, Config, Inbox, Link, RevealAt, Screen, SurfaceClock, SurfaceId, SurfaceMode, Terminal,
 	surface::EpochId,
 };
-use stencil_termview::{Align, Cover, Grid, GridHandle, Keyboard, Options, Target, TermSource};
+use stencil_termview::{
+	Align, Cover, Grid, GridHandle, Keyboard, Options, Target, TermPolicy, TermSource,
+};
 use stencil_ui::{
 	Document, EventKind, ItemsRevision, Key, NodeId, Tag, css::Length, text::LineHeight,
 };
@@ -331,10 +333,17 @@ fn mount_grid(
 	let el = doc.create(Tag::Div);
 	doc.add_class(el, "tp-pane");
 	doc.append(stage, el);
+	if options.keyboard == Keyboard::Web {
+		// Leave unclaimed shortcuts to the browser. Even a write to Silent
+		// would return the replay to the live end of its scrollback.
+		doc.provide(el, TermPolicy {
+			keeps: Some(Rc::new(|_, _, press| Keyboard::Web.web_ctrl_letter(press))),
+			..TermPolicy::default()
+		});
+	}
 	let handle = GridHandle::mount(doc, el, source);
 	handle.with_grid(doc, |grid, doc| {
-		// A replay has no program to interrupt. Copy before the grid sends
-		// a PC browser's Ctrl+C to Silent, but leave surface inputs alone.
+		// Claim Ctrl+C only when copying, leaving surface inputs alone.
 		if options.keyboard == Keyboard::Web {
 			let input = grid.input();
 			doc.on_capture_event(handle.root(), EventKind::KeyDown, move |doc, ev| {
@@ -362,7 +371,7 @@ fn copy(handle: GridHandle, doc: &mut Document) -> bool {
 }
 
 #[test]
-fn web_ctrl_c_copies_selected_replay_cells() {
+fn web_replay_leaves_shortcuts_unconsumed_unless_copying_selected_cells() {
 	use stencil_ui::{HostRequest, InputEvent, Modifiers, Physical, Plugin};
 
 	<stencil_effects::Effects as Plugin>::register();
@@ -372,19 +381,28 @@ fn web_ctrl_c_copies_selected_replay_cells() {
 	let mut pane = Pane::mount_with_options(
 		&mut doc,
 		stage,
-		Screen::with_config(80, 24, config()),
+		Screen::with_config(80, 3, config()),
 		true,
 		Options { keyboard: Keyboard::Web, ..options() },
 	);
-	pane.feed(b"$ ls\r\nfile", 0);
+	pane.feed(b"$ ls\r\nfile\r\n$ pwd\r\n/tmp", 0);
 	pane.grid.focus(&mut doc);
-	pane.term.borrow_mut().screen_mut().select((0, 2), (1, 3));
-	assert!(doc.handle_input(InputEvent::KeyDown {
-		key:      Key::Char('c'),
+	pane
+		.grid
+		.with(&mut doc, |grid, doc, term| grid.scroll_by(doc, term.unwrap(), 1));
+	let shortcut = |c| InputEvent::KeyDown {
+		key:      Key::Char(c),
 		mods:     Modifiers { primary: true, ..Modifiers::default() },
 		repeat:   false,
 		physical: Physical::default(),
-	}));
+	};
+	for c in ['c', 'f'] {
+		assert!(!doc.handle_input(shortcut(c)), "consumed {c}");
+		assert_eq!(pane.term.borrow().screen().display_offset(), 1, "scrolled on {c}");
+	}
+	pane.term.borrow_mut().screen_mut().select((0, 2), (1, 3));
+	assert!(doc.handle_input(shortcut('c')));
+	assert_eq!(pane.term.borrow().screen().display_offset(), 1);
 	let mut requests = Vec::new();
 	doc.drain_host_requests(&mut requests);
 	assert!(

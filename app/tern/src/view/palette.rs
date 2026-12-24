@@ -440,8 +440,7 @@ pub struct Palette {
 	plugin_rows:       Vec<crate::plugins::Command>,
 	/// The versions ([`versions`]) `plugin_rows` were checked at.
 	plugins_at:        Option<(u64, u64, u64)>,
-	/// Window shortcuts belong to the pane that opened the palette, not
-	/// its query field.
+	/// Whether grid shortcuts applied before the palette took focus.
 	terminal:          bool,
 	/// Where focus was as the palette opened: the scope of [`Self::scoped`].
 	focus_scope:       Option<NodeId>,
@@ -1266,7 +1265,12 @@ pub fn open(app: &mut Tern) {
 		// palette taking focus must not change them.
 		let focus = app.ui.focused();
 		app.palette.focus_scope = focus;
-		app.palette.terminal = super::tabbar::terminal_keys(&app.session);
+		app.palette.terminal = if focus.is_some() {
+			super::keys::grid_focused(&app.ui)
+		} else {
+			// A programmatic open without keyboard focus shows the pane's hints.
+			super::tabbar::terminal_keys(&app.session)
+		};
 		app.palette.focus_block = crate::plugins::focused_block(app).map(str::to_owned);
 		app.palette.scoped = focus
 			.map(|f| tern_plugins::replica::ScopedAction::in_scope(&app.ui, f))
@@ -3639,6 +3643,28 @@ mod tests {
 					app.render();
 					assert_eq!(super::is_open(&app).then(|| super::scope(&app)), expected);
 				}
+			}
+		});
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn web_commands_shortcut_toggles_from_terminal_find() {
+		use stencil_ui::Key;
+
+		use crate::view::keymap::{tests::web_down, with_web_defaults};
+
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		with_web_defaults(|| {
+			app.render();
+			crate::view::find::open(&mut app);
+			app.render();
+			let key = Key::Char('P');
+			for expected in [Some(Scope::Commands), None] {
+				assert!(web_down(&mut app, key, key.us_physical().0, true, true));
+				app.render();
+				assert_eq!(super::is_open(&app).then(|| super::scope(&app)), expected);
 			}
 		});
 	}

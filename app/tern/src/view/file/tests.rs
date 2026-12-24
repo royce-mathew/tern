@@ -1586,6 +1586,63 @@ fn saving_a_new_file_on_close_writes_it_before_the_block_closes() {
 	assert_eq!(std::fs::read_to_string(&path).expect("the new file"), "fresh\n");
 }
 
+#[cfg(desktop)]
+#[test]
+fn web_undo_focus_returns_to_the_loaded_note() {
+	use stencil_ui::{Code, Key};
+
+	use crate::view::keymap::{tests::web_down, with_web_defaults};
+
+	let dir = tempfile::tempdir().unwrap();
+	let hub = hub();
+	let mut app = Tern::new(Session::new(Settings::default(), dir.path().to_owned(), true));
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	app.files.client.in_process(LOCAL, &hub);
+	app.files.linked.push((LOCAL, None));
+	app.files.local = true;
+	app.session.set_wake(stencil_thread::Wake::Noop);
+	app.render();
+	let shell = app.session.focus_id().unwrap();
+	let note = app.session.new_note().unwrap();
+	let file = app.session.pane(note).unwrap().file().unwrap().file.clone();
+	let ready = |app: &Tern| {
+		app.files
+			.doc_of_block(app.session.focus_id().unwrap())
+			.is_some_and(|d| d.load == Load::Ready)
+	};
+	until(&mut app, "initial note", ready);
+	// Loaded empty notes are discarded immediately, with no Undo.
+	let h = open_document(&mut app, shell, &file, false);
+	until(&mut app, "editable note", |app| loaded(app, h));
+	replace_document(&mut app, h, "Keep this note\n");
+	save_document(&mut app, h, None, None, false);
+	until(&mut app, "saved note", |app| {
+		matches!(document_save_state(app, h), SaveState::Saved { .. })
+	});
+	close_document(&mut app, h);
+	close_now(&mut app, note);
+	assert!(note_undo_pending(&app));
+	app.render();
+	app.ui.dispatch_pending();
+	app.drain_deferred();
+	assert!(app.stage.grid(&app.ui, shell).unwrap().focused(&app.ui));
+	with_web_defaults(|| {
+		assert!(web_down(&mut app, Key::Char('z'), Code::KeyZ, true, false));
+		until(&mut app, "restored note", ready);
+		app.render();
+		app.ui.dispatch_pending();
+		app.drain_deferred();
+		let id = app.session.focus_id().unwrap();
+		assert_eq!(app.session.blocks_showing(&file), [id]);
+		assert_eq!(super::text(&app, id).as_deref(), Some("Keep this note\n"));
+		assert!(
+			app.ui
+				.ancestors(app.ui.focused().unwrap())
+				.any(|n| Some(n) == app.stage.pane_root(id))
+		);
+	});
+}
+
 /// A note's `note:` name has no extension to sniff: it stays Markdown,
 /// rendered, once its text loads.
 #[test]

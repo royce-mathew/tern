@@ -1,4 +1,15 @@
+#[cfg(desktop)]
+use stencil_ui::Code;
+
 use super::*;
+#[cfg(desktop)]
+use crate::{
+	daemon::wire::Request,
+	view::keymap::{
+		self,
+		tests::{web_down, web_window},
+	},
+};
 
 #[cfg(desktop)]
 #[test]
@@ -146,39 +157,81 @@ fn double_left_reenters_the_tray_as_soon_as_an_agent_hands_back_focus() {
 }
 
 #[cfg(desktop)]
+fn web_chat(app: &mut Tern) -> u64 {
+	let pane = app.session.focus_id().unwrap();
+	let recording = include_str!("../../../goldens/fixtures/omp-tray-viewing.jsonl");
+	let first = "1".parse().unwrap();
+	let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+	term
+		.screen_mut()
+		.feed(&replay(recording, None, Some(&first)).unwrap());
+	term.screen_mut().feed(b"\x1b[?5522h");
+	draw_frame(app);
+	let grid = app.stage.grid_handle(pane).unwrap();
+	grid.with_grid(&mut app.ui, |grid, doc| {
+		grid.set_options(doc, stencil_termview::Options {
+			keyboard: stencil_termview::Keyboard::Web,
+			..Default::default()
+		});
+	});
+	grid.focus(&mut app.ui);
+	pane
+}
+
+#[cfg(desktop)]
 #[test]
-fn web_ctrl_v_from_a_tray_card_pastes_fresh_data_to_chat() {
-	use stencil_termview::Keyboard;
-	use stencil_ui::Code;
-	use stencil_window::{ClipboardData, Doc};
-
-	use crate::{
-		daemon::wire::Request,
-		view::keymap::{
-			self,
-			tests::{web_down, web_window},
-		},
-	};
-
+fn web_ctrl_c_from_a_tray_card_copies_a_surviving_selection_without_interrupting() {
 	keymap::with_web_defaults(|| {
 		let (mut app, sent) = web_window();
 		let pane = app.session.focus_id().unwrap();
-		let recording = include_str!("../../../goldens/fixtures/omp-tray-viewing.jsonl");
-		let first = "1".parse().unwrap();
 		let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
-		term
-			.screen_mut()
-			.feed(&replay(recording, None, Some(&first)).unwrap());
-		term.screen_mut().feed(b"\x1b[?5522h");
-		draw_frame(&mut app);
-		let grid = app.stage.grid_handle(pane).unwrap();
-		grid.with_grid(&mut app.ui, |grid, doc| {
-			grid.set_options(doc, stencil_termview::Options {
-				keyboard: Keyboard::Web,
-				..Default::default()
-			});
-		});
-		grid.focus(&mut app.ui);
+		term.screen_mut().feed(b"\x1b[2J\x1b[Hselected\r\n");
+		web_chat(&mut app);
+		let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+		term.screen_mut().select((0, 0), (0, 7));
+		assert!(focus_glance(&mut app));
+		assert!(in_tray(&app, pane));
+
+		sent.lock().clear();
+		assert!(web_down(&mut app, Key::Char('c'), Code::KeyC, true, false));
+		let mut requests = Vec::new();
+		app.ui.drain_host_requests(&mut requests);
+		assert!(requests.iter().any(
+			|r| matches!(r, stencil_ui::HostRequest::Clipboard { text, .. } if text == "selected")
+		));
+		assert!(
+			!sent
+				.lock()
+				.iter()
+				.any(|r| matches!(r, Request::Input { .. }))
+		);
+	});
+}
+
+#[cfg(desktop)]
+#[test]
+fn web_ctrl_shift_d_from_a_tray_card_splits_right_not_down() {
+	keymap::with_web_defaults(|| {
+		let (mut app, _) = web_window();
+		let pane = web_chat(&mut app);
+		assert!(focus_glance(&mut app));
+		assert!(in_tray(&app, pane));
+
+		assert!(web_down(&mut app, Key::Char('D'), Code::KeyD, true, true));
+		assert_ne!(app.session.focus_id(), Some(pane));
+		assert!(app.session.focus_dir(crate::layout::Dir::Left));
+		assert_eq!(app.session.focus_id(), Some(pane));
+	});
+}
+
+#[cfg(desktop)]
+#[test]
+fn web_ctrl_v_from_a_tray_card_pastes_fresh_data_to_chat() {
+	use stencil_window::{ClipboardData, Doc};
+
+	keymap::with_web_defaults(|| {
+		let (mut app, sent) = web_window();
+		let pane = web_chat(&mut app);
 		press_key(&mut app, Key::Left);
 		press_key(&mut app, Key::Left);
 		assert!(in_tray(&app, pane));

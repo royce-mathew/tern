@@ -188,12 +188,13 @@ impl OptionAsAlt {
 /// Option still modifies control chords and editing keys either way.
 /// `kitty`: the program enabled the kitty keyboard protocol, so ⌘ and
 /// Windows/Super chords reach it with Super, as in kitty.
-pub fn press(
+pub(super) fn press(
 	keyboard: Keyboard,
 	pressed: &KeyPress,
 	composing: bool,
 	option: OptionAsAlt,
 	kitty: bool,
+	host_clipboard_keys: bool,
 ) -> Press {
 	let key = &pressed.key;
 	let latin = pressed.latin_key();
@@ -224,13 +225,24 @@ pub fn press(
 	// for German AltGr+Q, which types `@`): its characters come as text.
 	let altgr = matches!(keyboard, Keyboard::Windows) && mods.ctrl && mods.alt;
 	// Off Apple keyboards Ctrl+C reaches the program unless the host
-	// took it for a selection. Ctrl+Shift+C / V always copy and paste.
-	let shifted_clipboard = !matches!(keyboard, Keyboard::Apple) && mods.ctrl && mods.shift;
+	// took it for a selection. Standalone grids provide shifted copy and paste.
+	let shifted_clipboard = !host_clipboard_keys
+		&& !matches!(keyboard, Keyboard::Apple)
+		&& mods.ctrl
+		&& mods.shift
+		&& !mods.alt;
 	match key {
 		Key::Char(_) if altgr => Press::Text,
 		Key::Char(_) if shifted_clipboard && matches!(latin, Key::Char('c' | 'C')) => Press::Copy,
 		Key::Char(_) if shifted_clipboard && matches!(latin, Key::Char('v' | 'V')) => Press::App,
-		Key::Char(c) if mods.ctrl => send(TermKey::Char(*c)),
+		Key::Char(c) if mods.ctrl => {
+			let c = if mods.shift && kitty {
+				c.to_ascii_lowercase()
+			} else {
+				*c
+			};
+			send(TermKey::Char(c))
+		},
 		// Alt+character is the character typed without Option, ESC-prefixed:
 		// a letter keeps Shift for the encoder (`ESC B`), a symbol already
 		// carries it (⌥⇧2 is `ESC @`).
@@ -403,7 +415,7 @@ mod tests {
 		option: OptionAsAlt,
 		kitty: bool,
 	) -> Press {
-		super::press(keyboard, &KeyPress::new(key, mods), composing, option, kitty)
+		super::press(keyboard, &KeyPress::new(key, mods), composing, option, kitty, false)
 	}
 
 	/// A press of the key at US `code` typing `c` alone on a Russian layout
@@ -674,6 +686,24 @@ mod tests {
 	}
 
 	#[test]
+	fn unclaimed_clipboard_keys_keep_their_modifiers() {
+		for kitty in [false, true] {
+			for c in ['c', 'v'] {
+				for alt in [true, false] {
+					let key = Key::Char(c);
+					let held = Modifiers { primary: true, shift: true, alt, ..Default::default() };
+					let press = KeyPress::new(key, held);
+					let expected = Mods::CTRL | Mods::SHIFT | if alt { Mods::ALT } else { Mods::EMPTY };
+					assert_eq!(
+						super::press(Keyboard::Linux, &press, false, OptionAsAlt::Off, kitty, !alt),
+						Press::Send(TermKey::Char(c), expected)
+					);
+				}
+			}
+		}
+	}
+
+	#[test]
 	fn word_deletes_reach_the_program_as_xterm_sends_them() {
 		let bytes = |press: Press| {
 			let Press::Send(key, mods) = press else {
@@ -738,8 +768,9 @@ mod tests {
 
 	#[test]
 	fn russian_layouts_copy_and_send_control_codes_by_the_us_key() {
-		let on =
-			|keyboard, press: &KeyPress| super::press(keyboard, press, false, OptionAsAlt::Off, false);
+		let on = |keyboard, press: &KeyPress| {
+			super::press(keyboard, press, false, OptionAsAlt::Off, false, false)
+		};
 		// ⌘С copies, ⌘М stays macOS's paste.
 		assert_eq!(on(Keyboard::Apple, &russian('с', KEY_C, META)), Press::Copy);
 		assert_eq!(on(Keyboard::Apple, &russian('м', KEY_V, META)), Press::App);
@@ -785,7 +816,7 @@ mod tests {
 			let screen = stencil_term::Screen::new(80, 24);
 			let mut term = Terminal::remote(screen, link, &stencil_term::Inbox::new());
 			let Press::Send(key, mods) =
-				super::press(Keyboard::Apple, press, false, OptionAsAlt::Off, false)
+				super::press(Keyboard::Apple, press, false, OptionAsAlt::Off, false, false)
 			else {
 				panic!("{press:?} sends nothing");
 			};

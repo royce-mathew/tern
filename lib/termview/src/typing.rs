@@ -453,7 +453,14 @@ pub fn keydown(doc: &mut Document, root: NodeId, ev: &mut Event) {
 			}
 		});
 		let kitty = term.screen().key_flags() != 0;
-		let p = press(grid.options.keyboard, &pressed, composing, option, kitty);
+		let p = keys::press(
+			grid.options.keyboard,
+			&pressed,
+			composing,
+			option,
+			kitty,
+			p.host_clipboard_keys,
+		);
 		let p = if pages || term.screen().at_prompt() {
 			page_scrollback(p)
 		} else {

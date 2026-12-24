@@ -197,6 +197,9 @@ pub enum Binding {
 	Remove {
 		/// Action names to subtract from this shortcut's defaults.
 		remove: Vec<String>,
+		/// Block-scoped commands recorded ahead of the remaining fallbacks.
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		scoped: Vec<String>,
 	},
 }
 
@@ -206,7 +209,7 @@ impl Binding {
 		match self {
 			Self::One(name) => std::slice::from_ref(name),
 			Self::Many(names) => names,
-			Self::Remove { .. } => &[],
+			Self::Remove { scoped, .. } => scoped,
 		}
 	}
 }

@@ -25,6 +25,11 @@ pub fn takes(app: &Tern, press: &KeyPress) -> bool {
 		&& super::composer::focused_grid(app).is_some_and(|id| selects(app, id))
 }
 
+/// A tray card can hand the keyboard back to the pane during dispatch.
+pub(super) fn selected(app: &Tern) -> bool {
+	app.session.focus_id().is_some_and(|id| selects(app, id))
+}
+
 /// A drag across cells and command blocks belongs to the screen; a drag
 /// inside a block belongs to the document.
 fn selects(app: &Tern, id: u64) -> bool {

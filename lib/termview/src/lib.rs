@@ -240,7 +240,7 @@ pub use self::{
 };
 use self::{
 	compose::Composition,
-	keys::{Press, page_scrollback, press, send_key, term_mods},
+	keys::{Press, page_scrollback, send_key, term_mods},
 	look::{cell_text, in_word},
 	paint::{Face, Frame, Row, Source},
 	pointer::{pointerdown, pointermove, pointerup},
@@ -403,37 +403,39 @@ pub type TermSource = Rc<dyn TermData>;
 pub struct TermPolicy {
 	/// The glyphs prompt bars draw language runtimes' segments with (Tern:
 	/// its Python, Node and Go marks).
-	pub prompt_glyphs: PromptGlyphs,
+	pub prompt_glyphs:       PromptGlyphs,
 	/// Whether a plain click on a URL in the cells opens it, beside ⌘-click
 	/// (unless the program tracks the mouse or ⇧ is held).
-	pub plain_links:   bool,
+	pub plain_links:         bool,
 	/// Whether a finger selects cells the touch way (iOS's): a long press
 	/// selects the word under it with handles to drag.
-	pub touch_select:  bool,
+	pub touch_select:        bool,
 	/// Whether pastes (and multi-line/control IME commits) are emitted as
 	/// [`TermAction::Paste`] for the host to confirm/rewrite instead of
 	/// pasting straight into the terminal.
-	pub custom_paste:  bool,
+	pub custom_paste:        bool,
+	/// The host resolves PC clipboard shortcuts, including explicit unbinds.
+	pub host_clipboard_keys: bool,
 	/// Keys the app keeps while a grid has focus, beyond ⌘/Super chords.
-	pub keeps:         Option<Rc<dyn Fn(&Document, NodeId, &KeyPress) -> bool>>,
+	pub keeps:               Option<Rc<dyn Fn(&Document, NodeId, &KeyPress) -> bool>>,
 	/// Whether plain `PageUp`/`PageDown` page the scrollback while a
 	/// program runs, as at a shell prompt.
-	pub pages:         Option<Rc<dyn Fn(&Document, NodeId) -> bool>>,
+	pub pages:               Option<Rc<dyn Fn(&Document, NodeId) -> bool>>,
 	/// Whether the program is not ready for `input` yet (the grid holds it
 	/// in typing order, drawn at the cursor, until [`release_ready`] or
 	/// [`release_held`]).
-	pub holds:         Option<Rc<dyn Fn(&mut Document, NodeId, Sending<'_>) -> bool>>,
+	pub holds:               Option<Rc<dyn Fn(&mut Document, NodeId, Sending<'_>) -> bool>>,
 	/// Text typed, committed by an IME, or pasted into the grid before it
 	/// goes to the program: true when the host took it instead.
-	pub take_text:     Option<Rc<dyn Fn(&mut Document, NodeId, &str) -> bool>>,
+	pub take_text:           Option<Rc<dyn Fn(&mut Document, NodeId, &str) -> bool>>,
 	/// A key or text is about to go to the program.
-	pub sending:       Option<Rc<dyn Fn(&mut Document, NodeId, Sending<'_>)>>,
+	pub sending:             Option<Rc<dyn Fn(&mut Document, NodeId, Sending<'_>)>>,
 	/// The host's text system moved the selection in the reported input text
 	/// (`anchor..focus` bytes); true when the app took it.
-	pub select_text:   Option<Rc<dyn Fn(&mut Document, NodeId, usize, usize) -> bool>>,
+	pub select_text:         Option<Rc<dyn Fn(&mut Document, NodeId, usize, usize) -> bool>>,
 	/// A finger's long press at viewport (`x`, `y`) before touch selection
 	/// selects the word there; true when the host handled it itself.
-	pub hold_gesture:  Option<Rc<dyn Fn(&mut Document, NodeId, f32, f32) -> bool>>,
+	pub hold_gesture:        Option<Rc<dyn Fn(&mut Document, NodeId, f32, f32) -> bool>>,
 }
 
 fn rc_eq<T: ?Sized>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
@@ -450,6 +452,7 @@ impl PartialEq for TermPolicy {
 			&& self.plain_links == other.plain_links
 			&& self.touch_select == other.touch_select
 			&& self.custom_paste == other.custom_paste
+			&& self.host_clipboard_keys == other.host_clipboard_keys
 			&& rc_eq(&self.keeps, &other.keeps)
 			&& rc_eq(&self.pages, &other.pages)
 			&& rc_eq(&self.holds, &other.holds)
@@ -467,6 +470,7 @@ impl fmt::Debug for TermPolicy {
 			.field("plain_links", &self.plain_links)
 			.field("touch_select", &self.touch_select)
 			.field("custom_paste", &self.custom_paste)
+			.field("host_clipboard_keys", &self.host_clipboard_keys)
 			.field("keeps", &self.keeps.as_ref().map(|_| ".."))
 			.field("pages", &self.pages.as_ref().map(|_| ".."))
 			.field("holds", &self.holds.as_ref().map(|_| ".."))

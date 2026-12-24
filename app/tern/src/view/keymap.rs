@@ -719,7 +719,8 @@ pub const DEFAULTS: &[(&str, Action)] = &[
 	("pc:ctrl+shift+0", Action::Tab(9)),
 	// By physical key too: where the digit row types
 	// `&é"'…` alone (AZERTY), ⌘ and ⌥ still pick tabs by position.
-	// Ctrl+Shift+N needs none: Shift types the digit there.
+	// On Turkish Q, Shift+0 types `=` and browsers may omit the base digit.
+	("pc:ctrl+shift+digit_0", Action::Tab(9)),
 	("cmd+digit_1", Action::Tab(0)),
 	("cmd+digit_2", Action::Tab(1)),
 	("cmd+digit_3", Action::Tab(2)),
@@ -1094,7 +1095,7 @@ impl Keymap {
 				.web_grid
 				.as_ref()?
 				.keys(action)
-				.next()
+				.find(|keys| !browser_reserved(keys))
 				.map_or_default(caps),
 		)
 	}
@@ -1369,6 +1370,25 @@ impl Bindings {
 		layer.append(&mut lower);
 		self.binds = layer;
 		self.reindex();
+	}
+
+	/// Subtract from every spelling of this press, not from its sequences.
+	/// Drop exhausted rows: an empty row means an explicit whole-key unbind.
+	fn subtract(&mut self, keys: &[Shortcut], action: &Action) {
+		let mut index = 0;
+		let explicit = self.explicit;
+		self.binds.retain_mut(|(other, actions)| {
+			let was_explicit = index < explicit;
+			index += 1;
+			if actions.is_empty() || other.len() != keys.len() || !takes(keys, false, other) {
+				return true;
+			}
+			actions.retain(|a| a != action);
+			if actions.is_empty() && was_explicit {
+				self.explicit -= 1;
+			}
+			!actions.is_empty()
+		});
 	}
 
 	fn reindex(&mut self) {
@@ -1780,21 +1800,21 @@ fn user_layer(
 				continue;
 			},
 		};
-		if let Binding::Remove { remove } = binding {
+		if let Binding::Remove { remove, .. } = binding {
 			for name in remove {
 				match name.parse::<Action>() {
 					Ok(action) => {
 						for table in std::iter::once(&mut map.window).chain(map.web_grid.as_deref_mut()) {
-							if let Some(&i) = table.index.get(&keys) {
-								table.binds[i].1.retain(|a| *a != action);
-								removed = true;
-							}
+							table.subtract(&keys, &action);
 						}
+						removed = true;
 					},
 					Err(err) => errors.push(format!("`{spelled}`: {err}")),
 				}
 			}
-			continue;
+			if binding.actions().is_empty() {
+				continue;
+			}
 		}
 		let mut actions: Vec<Action> = binding
 			.actions()
@@ -1816,6 +1836,12 @@ fn user_layer(
 				Some(action)
 			})
 			.collect();
+		if matches!(binding, Binding::Remove { .. }) {
+			actions.retain(|a| scoped_action(plugin, a));
+			if actions.is_empty() {
+				continue;
+			}
+		}
 		// An absent plugin must not take a key or suppress a shorter
 		// binding as the prefix of an unavailable sequence.
 		if !actions.is_empty()
@@ -2159,11 +2185,39 @@ const fn pc_key(key: Key) -> Option<&'static str> {
 	})
 }
 
+/// Ordinary PC browser tabs reserve these accelerators before DOM keydown.
+/// Keep the bindings for installed/fullscreen clients, but never direct a
+/// user to close the browser window when they mean to close one pane.
+pub(super) fn browser_reserved(keys: &[Shortcut]) -> bool {
+	current().web_grid.is_some()
+		&& keys.iter().any(|chord| {
+			let m = chord.mods;
+			if !m.primary || m.alt || m.secondary {
+				return false;
+			}
+			match chord.key {
+				Key::Tab => true,
+				Key::PageUp | Key::PageDown => !m.shift,
+				key => matches!(
+					match key {
+						Key::Char(c) => Some(c),
+						Key::Other(code) => code.us_char(),
+						_ => None,
+					},
+					Some('t' | 'w' | 'n')
+				),
+			}
+		})
+}
+
 /// The keycaps of the keys shown for `action` (the keymap's first), empty
 /// when no key runs it.
 pub fn shown_caps(action: &Action) -> Vec<Cow<'static, str>> {
 	let keymap = current();
-	keymap.keys(action).next().map_or_default(caps)
+	keymap
+		.keys(action)
+		.find(|keys| !browser_reserved(keys))
+		.map_or_default(caps)
 }
 
 /// Keycaps ([`caps`]) as one label: each chord run together on Apple
@@ -2237,12 +2291,19 @@ pub fn bind(settings: &mut Settings, keys: &[Shortcut], action: &Action) -> Vec<
 	let plugin = plugin_binds();
 	if scoped_action(&plugin, action) {
 		let keyboard = settings.keyboard();
+		let binding = settings.keybinds.iter_mut().find_map(|(spelled, binding)| {
+			keybind_keys(keyboard, spelled)
+				.is_ok_and(|other| other == keys)
+				.then_some(binding)
+		});
+		if let Some(Binding::Remove { scoped, .. }) = binding {
+			let name = action.to_string();
+			scoped.retain(|a| a != &name);
+			scoped.insert(0, name);
+			return Vec::new();
+		}
 		let mut actions = vec![action.clone()];
-		if let Some((_, binding)) = settings
-			.keybinds
-			.iter()
-			.find(|(spelled, _)| keybind_keys(keyboard, spelled).is_ok_and(|other| other == keys))
-		{
+		if let Some(binding) = binding {
 			actions.extend(
 				binding
 					.actions()
@@ -2310,36 +2371,50 @@ fn remove_actions(
 	remove: impl Fn(&Action) -> bool,
 ) {
 	let actions = map.get(keys);
-	if let Some(grid) = &map.web_grid
-		&& grid.get(keys) != actions
+	let binding = settings.keybinds.iter_mut().find_map(|(spelled, binding)| {
+		keybind_keys(map.keyboard, spelled)
+			.is_ok_and(|k| k == keys)
+			.then_some(binding)
+	});
+	if matches!(binding, Some(Binding::Remove { .. }))
+		|| map
+			.web_grid
+			.as_ref()
+			.is_some_and(|grid| grid.get(keys) != actions)
 	{
 		// A replacement list would export one context's defaults to the
 		// other. Store the edit relative to the inherited bindings instead.
-		let mut removed = Vec::new();
-		settings.keybinds.retain(|spelled, binding| {
-			if !keybind_keys(map.keyboard, spelled).is_ok_and(|k| k == keys) {
-				return true;
-			}
-			if let Binding::Remove { remove } = binding {
-				removed.append(remove);
-			}
-			false
-		});
-		for action in actions.iter().chain(grid.get(keys)).filter(|a| remove(a)) {
+		let mut binding = binding;
+		let (mut removed, mut scoped) = match binding.as_deref_mut() {
+			Some(Binding::Remove { remove, scoped }) => {
+				(std::mem::take(remove), std::mem::take(scoped))
+			},
+			Some(entry) => (Vec::new(), entry.actions().to_vec()),
+			None => (Vec::new(), Vec::new()),
+		};
+		scoped.retain(|name| !name.parse::<Action>().is_ok_and(|a| remove(&a)));
+		for action in map
+			.contexts()
+			.flat_map(|t| t.get(keys))
+			.filter(|a| remove(a))
+		{
 			let name = action.to_string();
 			if !removed.contains(&name) {
 				removed.push(name);
 			}
 		}
-		settings
-			.keybinds
-			.insert(keybind_name(map.keyboard, keys), Binding::Remove { remove: removed });
-	} else {
-		let kept = actions.iter().filter(|a| !remove(a)).cloned().collect();
-		if map.web_grid.is_some() {
+		let updated = Binding::Remove { remove: removed, scoped };
+		if let Some(entry) = binding {
+			*entry = updated;
+		} else {
 			settings
 				.keybinds
-				.retain(|name, _| !keybind_keys(map.keyboard, name).is_ok_and(|k| k == keys));
+				.insert(keybind_name(map.keyboard, keys), updated);
+		}
+	} else {
+		let kept = actions.iter().filter(|a| !remove(a)).cloned().collect();
+		if binding.is_none() && map.web_grid.is_some() {
+			// No user entry: the current tables already are the inherited ones.
 			store_binding(settings, map.keyboard, keys, kept);
 		} else {
 			rebind_on(map.keyboard, settings, keys, kept);
@@ -2374,9 +2449,9 @@ fn reset_on(keyboard: Keyboard, settings: &mut Settings, action: &Action, plugin
 				if !keybind_keys(keyboard, spelled).is_ok_and(|other| takes(keys, true, &other)) {
 					return true;
 				}
-				if let Binding::Remove { remove } = binding {
+				if let Binding::Remove { remove, scoped } = binding {
 					remove.retain(|a| a != &name);
-					return !remove.is_empty();
+					return !remove.is_empty() || !scoped.is_empty();
 				}
 				false
 			});
@@ -2861,6 +2936,64 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn web_hints_skip_browser_window_and_tab_accelerators() {
+		with_web_defaults(|| {
+			for cmd in [Command::ClosePane, Command::NewTab] {
+				assert!(cmd.pane_keys(true).is_empty(), "{cmd:?}");
+				assert!(cmd.pane_keys(false).is_empty(), "{cmd:?}");
+			}
+			let settings = user(&[("cmd+alt+shift+f6", one("close_pane"))]);
+			CURRENT.set(Rc::new(Keymap::on(Keyboard::Web, &settings, &PluginKeys::default()).0));
+			assert!(Command::ClosePane.pane_shortcut(true).ends_with("F6"));
+		});
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn web_shifted_copy_unbound_reaches_kitty_with_a_selection() {
+		use crate::daemon::wire::Request;
+		with_web_defaults(|| {
+			let (mut app, sent) = web_window();
+			let settings = user(&[("cmd+shift+c", one("unbind"))]);
+			CURRENT.set(Rc::new(Keymap::on(Keyboard::Web, &settings, &PluginKeys::default()).0));
+			app.render();
+			let id = app.session.focus_id().unwrap();
+			let grid = app.stage.grid_handle(id).unwrap();
+			grid.with_grid(&mut app.ui, |grid, doc| {
+				grid.set_options(doc, stencil_termview::Options {
+					keyboard: Keyboard::Web,
+					..Default::default()
+				})
+			});
+			grid.focus(&mut app.ui);
+			let screen = app
+				.session
+				.pane_mut(id)
+				.unwrap()
+				.term
+				.as_mut()
+				.unwrap()
+				.screen_mut();
+			screen.feed(b"\x1b[>1u\x1b[2J\x1b[Hselected");
+			screen.select((0, 0), (0, 7));
+			sent.lock().clear();
+			assert!(web_down(&mut app, Key::Char('C'), Code::KeyC, true, true));
+			let mut requests = Vec::new();
+			app.ui.drain_host_requests(&mut requests);
+			assert!(
+				!requests
+					.iter()
+					.any(|r| matches!(r, stencil_ui::HostRequest::Clipboard { .. }))
+			);
+			assert!(
+				sent.lock().iter().any(
+					|r| matches!(r, Request::Input { bytes, .. } if bytes.as_ref() == b"\x1b[99;6u")
+				)
+			);
+		});
+	}
+
+	#[test]
 	fn web_shortcut_labels_follow_the_viewer_without_changing_the_binding() {
 		let chord = keys("cmd+enter");
 		let caps = caps_on(Keyboard::Web, &chord);
@@ -2915,6 +3048,80 @@ pub(super) mod tests {
 					(remove == &down).then(|| right.clone())
 				);
 			}
+		});
+	}
+
+	#[test]
+	fn web_removing_a_recorded_shortcut_leaves_a_future_tmux_prefix_free() {
+		with_web_defaults(|| {
+			let mut settings = Settings::default();
+			let plugin = PluginKeys::default();
+			let chord = keys("f6");
+			let action = Action::Run(Command::NewTab);
+			rebind_on(Keyboard::Web, &mut settings, &chord, vec![action.clone()]);
+			let map = Keymap::on(Keyboard::Web, &settings, &plugin).0;
+			assert!(map.already_bound(&chord, &action));
+			remove_actions(&mut settings, &map, &chord, |a| a == &action);
+			settings.keybinds =
+				serde_json::from_str(&serde_json::to_string(&settings.keybinds).unwrap()).unwrap();
+			settings.keymap = KeymapPreset::Tmux;
+			settings.keymap_prefix = "f6".into();
+			let map = Keymap::on(Keyboard::Web, &settings, &plugin).0;
+			for table in map.contexts() {
+				assert!(table.starts(&chord));
+				assert_eq!(table.get(&keys("f6>%")), [Action::Run(Command::SplitRight)]);
+			}
+		});
+	}
+
+	#[test]
+	fn web_removing_a_tab_shortcut_covers_both_digit_spellings() {
+		with_web_defaults(|| {
+			let press = dispatch::binding_press(&keys("cmd+shift+digit_1")[0]);
+			assert_eq!(current().pane_action(true, &press, |_| true), Some(Action::Tab(0)));
+			for key in ["cmd+shift+1", "cmd+shift+digit_1"] {
+				let mut settings = Settings::default();
+				settings.keybinds = serde_json::from_value(serde_json::json!({
+					(key): { "remove": ["goto_tab:1"] }
+				}))
+				.unwrap();
+				let (map, errors) = Keymap::on(Keyboard::Web, &settings, &PluginKeys::default());
+				assert!(errors.is_empty(), "{errors:?}");
+				assert_eq!(map.pane_action(true, &press, |a| matches!(a, Action::Tab(_))), None);
+			}
+		});
+	}
+
+	#[test]
+	fn web_removing_reopen_note_keeps_composer_undo_unless_unbound() {
+		with_web_defaults(|| {
+			let chord = keys("cmd+z");
+			let press = dispatch::binding_press(&chord[0]);
+			let reopen = Action::Run(Command::ReopenNote);
+			assert_eq!(current().pane_action(true, &press, |_| true), Some(reopen.clone()));
+			let mut settings = Settings::default();
+			remove_actions(&mut settings, &current(), &chord, |a| a == &reopen);
+			let plugin = PluginKeys::default();
+			CURRENT.set(Rc::new(Keymap::on(Keyboard::Web, &settings, &plugin).0));
+			assert_eq!(current().pane_action(true, &press, |_| true), None);
+			assert!(!dispatch::replaces_edit(&press));
+			for binding in [one("unbind"), Binding::Many(Vec::new())] {
+				let settings = user(&[("cmd+z", binding)]);
+				CURRENT.set(Rc::new(Keymap::on(Keyboard::Web, &settings, &plugin).0));
+				assert!(dispatch::replaces_edit(&press));
+			}
+		});
+	}
+
+	#[test]
+	fn web_turkish_shift_zero_selects_tab_ten_without_a_base_character() {
+		with_web_defaults(|| {
+			let press = KeyPress {
+				key:      Key::Char('='),
+				mods:     Modifiers { primary: true, shift: true, ..Default::default() },
+				physical: Physical { code: Code::Digit0, unshifted: None },
+			};
+			assert_eq!(current().pane_action(true, &press, |_| true), Some(Action::Tab(9)));
 		});
 	}
 
@@ -3046,12 +3253,15 @@ pub(super) mod tests {
 				assert!(file::note_undo_pending(&app) || canvas::undo_pending(&app));
 				let input = app.stage.grid(&app.ui, shell).unwrap().input();
 				app.ui.focus(input);
+				app.ui.dispatch_pending();
+				app.drain_deferred();
 				assert_eq!(Command::ReopenNote.pane_shortcut(true), "Ctrl+Z");
 				assert!(web_down(&mut app, Key::Char('z'), Code::KeyZ, true, false));
 				assert!(!file::note_undo_pending(&app) && !canvas::undo_pending(&app));
 				let reopened = showing(&app);
 				assert_eq!(reopened.len(), 1, "restored {document:?} {drawing:?}");
 				assert_eq!(app.session.tab_of(reopened[0]), app.session.tab_of(shell));
+				assert_eq!(app.session.focus_id(), Some(reopened[0]));
 				app.session.focus(shell);
 				app.ui.focus(input);
 				assert_eq!(dispatch::resolve(&app, &dispatch::binding_press(&keys("cmd+z")[0])), None);
@@ -3811,6 +4021,36 @@ pub(super) mod tests {
 			assert_eq!(current().get(&keys).split_first(), Some((&action, before.get(&keys))));
 		}
 		let _ = apply(&Settings::default(), &PluginKeys::default());
+	}
+
+	#[test]
+	fn recording_a_scoped_plugin_shortcut_preserves_a_removed_fallback() {
+		let name = "plugin.probe.next";
+		let action = Action::Plugin(name.into());
+		let mut plugin = PluginKeys::default();
+		plugin.actions.insert(name.into());
+		plugin.scopes.insert(name.into(), "probe.view".into());
+		let mut settings = Settings::default();
+		settings.keybinds = serde_json::from_str(r#"{"cmd+d":{"remove":["split_right"]}}"#).unwrap();
+		let chord = keybind_keys(settings.keyboard(), "cmd+d").unwrap();
+		let _ = apply(&settings, &plugin);
+		assert!(bind(&mut settings, &chord, &action).is_empty());
+		let _ = apply(&Settings::default(), &PluginKeys::default());
+		settings.keybinds =
+			serde_json::from_str(&serde_json::to_string(&settings.keybinds).unwrap()).unwrap();
+		let (map, errors) = Keymap::on(Keyboard::Apple, &settings, &plugin);
+		assert!(errors.is_empty(), "{errors:?}");
+		let press = dispatch::binding_press(&keys("cmd+d")[0]);
+		assert_eq!(map.pane_action(false, &press, |_| true), Some(action));
+		assert_eq!(
+			map.pane_action(false, &press, |a| matches!(a, Action::Run(Command::SplitRight))),
+			None
+		);
+		assert!(
+			map.get(&keys("cmd+d"))
+				.iter()
+				.any(|a| matches!(a, Action::Code(_)))
+		);
 	}
 
 	#[test]

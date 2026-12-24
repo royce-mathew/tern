@@ -668,8 +668,10 @@ const fn workplane() -> bool {
 /// Every row, by topic and order: every action bound now or by default,
 /// and every palette command.
 fn rows(settings: &Settings, plugins: &PluginCommands, plugin_keys: &PluginKeys) -> Vec<Rc<Row>> {
-	let keymap = keymap::current();
-	let defaults = Keymap::defaults(settings, plugin_keys);
+	shortcut_rows(&keymap::current(), &Keymap::defaults(settings, plugin_keys), plugins)
+}
+
+fn shortcut_rows(keymap: &Keymap, defaults: &Keymap, plugins: &PluginCommands) -> Vec<Rc<Row>> {
 	let mut all: Vec<&Action> = Vec::new();
 	let mut seen = ByAction::<()>::default();
 	let commands: Vec<Action> = Command::ALL
@@ -699,7 +701,7 @@ fn rows(settings: &Settings, plugins: &PluginCommands, plugin_keys: &PluginKeys)
 			all.push(action);
 		}
 	}
-	let (bound, by_default) = (ByAction::keys_of(&keymap), ByAction::keys_of(&defaults));
+	let (bound, by_default) = (ByAction::keys_of(keymap), ByAction::keys_of(defaults));
 	let mut rows = Vec::new();
 	let mut tabs: Vec<Chord> = Vec::new();
 	let mut tabs_changed = false;
@@ -708,7 +710,7 @@ fn rows(settings: &Settings, plugins: &PluginCommands, plugin_keys: &PluginKeys)
 		let changed = now
 			.iter()
 			.chain(was)
-			.any(|keys| keymap.changed(&defaults, keys, action));
+			.any(|keys| keymap.changed(defaults, keys, action));
 		if let Action::Tab(n) = action {
 			tabs_changed |= changed;
 			for &keys in now {
@@ -765,20 +767,56 @@ fn rows(settings: &Settings, plugins: &PluginCommands, plugin_keys: &PluginKeys)
 		});
 	}
 	let (topic, order) = place(&Action::Run(Command::NextTab));
+	let tenth = bound
+		.get(&Action::Tab(9))
+		.first()
+		.map_or_default(|keys| keymap::label(&keymap::caps(keys)));
 	rows.push(Row {
 		topic: Topic::Builtin(topic),
 		order,
 		label: stencil_i18n::tr!("prefs.keyboard.show_tab_by_number").into_owned(),
-		hint: tr!(
-			"prefs.keyboard.bind_digit_hint",
-			tenth = stencil_i18n::Arg::display(&keymap::shown_label(&Action::Tab(9)))
-		),
+		hint: tr!("prefs.keyboard.bind_digit_hint", tenth = stencil_i18n::Arg::display(&tenth)),
 		target: Target::Tabs,
 		chords: tabs,
 		changed: tabs_changed,
 	});
+	if keymap.web_grid.is_some() {
+		for row in &mut rows {
+			context_hint(keymap, row);
+		}
+	}
 	rows.sort_by(|a, b| (&a.topic, a.order).cmp(&(&b.topic, b.order)));
 	rows.into_iter().map(Rc::new).collect()
+}
+
+/// Name the focus context beside each shortcut that differs. Keep the
+/// recorder's keycaps (and the bindings its × removes) free of prose.
+fn context_hint(map: &Keymap, row: &mut Row) {
+	// A view-specific row already names its scope (e.g. “In editors
+	// and text fields.”). Don't repeat “Window” for every editor key.
+	let show_window = row.hint.is_empty()
+		|| matches!(row.target, Target::Tabs | Target::One(Action::Run(_) | Action::FindStep(_)));
+	for chord in &row.chords {
+		let (keys, action) = &chord.binds[0];
+		let context =
+			match (map.get(keys).contains(action), map.pane(true).get(keys).contains(action)) {
+				(true, false) if show_window => tr!("prefs.keyboard.topic_window"),
+				(false, true) if !grid_only(action) => tr!("prefs.keyboard.in_terminals"),
+				_ => continue,
+			};
+		if !row.hint.is_empty() {
+			row.hint.push_str(" · ");
+		}
+		row.hint.push_str(&context);
+		row.hint.push_str(": ");
+		row.hint.push_str(&keymap::label(&chord.caps));
+	}
+}
+
+/// These actions require grid focus in `keys::applies_at`, even if
+/// the window table also has a binding for them.
+fn grid_only(action: &Action) -> bool {
+	matches!(action, Action::Run(Command::SelectAll) | Action::Send(_) | Action::Edge(_))
 }
 
 /// Keep distinct built-in commands and plugin action names in separate buckets.
@@ -809,7 +847,20 @@ impl<'a> ByAction<'a, Vec<&'a [Shortcut]>> {
 	fn keys_of(keymap: &'a Keymap) -> Self {
 		let mut by = Self::default();
 		for (keys, actions) in keymap.settings_bindings() {
+			if keymap.web_grid.is_some()
+				&& keymap::browser_reserved(keys)
+				&& !keys.first().is_some_and(|key| {
+					keymap.pane(false).explicit(key) || keymap.pane(true).explicit(key)
+				}) {
+				continue;
+			}
 			for action in actions {
+				if keymap.web_grid.is_some()
+					&& grid_only(action)
+					&& !keymap.pane(true).get(keys).contains(action)
+				{
+					continue;
+				}
 				let (list, _) = by.entry(action);
 				if !list.contains(&keys.as_slice()) {
 					list.push(keys);
@@ -1355,6 +1406,68 @@ mod tests {
 
 	use super::{Command, PluginKeys, Settings, TOPICS, digit_row, rows};
 
+	#[test]
+	fn web_rows_show_shortcuts_only_where_they_run() {
+		use super::{Action, Target, keymap};
+
+		keymap::with_web_defaults(|| {
+			let map = keymap::current();
+			let rows = super::shortcut_rows(&map, &map, &super::PluginCommands::new());
+			let row = |command| {
+				rows
+					.iter()
+					.find(|r| matches!(&r.target, Target::One(Action::Run(c)) if *c == command))
+					.expect("command row")
+			};
+			let select = row(Command::SelectAll);
+			assert_eq!(select.chords.len(), 1);
+			assert_eq!(select.chords[0].caps, ["Ctrl", "Alt", "Shift", "A"]);
+			assert!(
+				row(Command::SplitRight)
+					.hint
+					.contains("In terminals: Ctrl+Shift+D")
+			);
+			assert!(
+				row(Command::SplitDown)
+					.hint
+					.contains("Window: Ctrl+Shift+D")
+			);
+			assert!(
+				row(Command::ClosePane)
+					.chords
+					.iter()
+					.all(|c| { !matches!(keymap::label(&c.caps).as_str(), "Ctrl+W" | "Ctrl+Shift+W") })
+			);
+		});
+	}
+
+	#[test]
+	fn web_explicit_browser_shortcut_stays_editable() {
+		use stencil_termview::Keyboard;
+
+		use super::{Action, Binding, Keymap, Target, keymap};
+
+		keymap::with_web_defaults(|| {
+			let mut settings = Settings::default();
+			settings
+				.keybinds
+				.insert("cmd+shift+w".into(), Binding::One("split_right".into()));
+			let (map, errors) = Keymap::on(Keyboard::Web, &settings, &PluginKeys::default());
+			assert!(errors.is_empty(), "{errors:?}");
+			let rows = super::shortcut_rows(&map, &keymap::current(), &super::PluginCommands::new());
+			let split = rows
+				.iter()
+				.find(|r| matches!(r.target, Target::One(Action::Run(Command::SplitRight))))
+				.expect("split right");
+			assert!(split.changed);
+			assert!(
+				split
+					.chords
+					.iter()
+					.any(|c| c.caps == ["Ctrl", "Shift", "W"])
+			);
+		});
+	}
 	#[test]
 	fn numbered_tabs_share_a_row_and_every_command_has_one() {
 		let rows = rows(&Settings::default(), &super::PluginCommands::new(), &PluginKeys::default());

@@ -3307,7 +3307,9 @@ pub(super) fn tray_key(doc: &mut Document, ev: &mut stencil_ui::Event) -> bool {
 	if ev.is_stopped() || ev.is_prevented() {
 		return ev.is_stopped();
 	}
-	if !super::keys::edits_grid(doc, &press) {
+	// Keep the grid's keymap through deferred dispatch too: the same
+	// chord can mean a different command back on the card.
+	if !super::keys::grid_keeps(doc, grid.root(), &press) {
 		doc.focus(tray);
 	}
 	false
